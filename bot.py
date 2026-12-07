@@ -4,6 +4,9 @@ import re
 import os
 from datetime import datetime, date, timedelta
 import pytz
+from urllib.parse import quote
+
+from tt_parse import calculate_result, has_result, results_from_messages
 
 # ── Config ──────────────────────────────────────────────────────────────────
 TOKEN = os.environ["DISCORD_TOKEN"]
@@ -62,39 +65,6 @@ def strip_league_emoji(text: str) -> str:
     for emoji in LEAGUE_MAP:
         text = text.replace(emoji, "")
     return text.strip()
-
-
-# ── Result calculation ────────────────────────────────────────────────────────
-
-def calculate_result(pick_text: str) -> tuple[int, int, int, float]:
-    """
-    Count wins, losses, voids and net units from pick text.
-    Rule: each ✅ = +1U, each ❌ = -1U, each 💀 = void (0U)
-    Emojis already reflect correct unit amounts (2U picks show ✅✅ etc.)
-    Voids: a 💀 with no ✅ or ❌ in the same component = void
-    """
-    # Split by + or AND to get components
-    components = re.split(r'\s+(?:AND|\+)\s+', pick_text, flags=re.IGNORECASE)
-    total_wins = 0
-    total_losses = 0
-    total_voids = 0
-
-    for component in components:
-        w = component.count("✅")
-        l = component.count("❌")
-        v = component.count("💀")
-        if v > 0 and w == 0 and l == 0:
-            total_voids += v
-        else:
-            total_wins += w
-            total_losses += l
-
-    net_units = float(total_wins - total_losses)
-    return total_wins, total_losses, total_voids, net_units
-
-
-def has_result(pick_text: str) -> bool:
-    return "✅" in pick_text or "❌" in pick_text or "💀" in pick_text
 
 
 # ── Supabase — picks table ────────────────────────────────────────────────────
@@ -229,7 +199,7 @@ async def db_insert_result(session: aiohttp.ClientSession, pick: dict):
 async def db_update_result(session: aiohttp.ClientSession, alert_key: str, pick_text: str):
     """Update an existing result with new pick text."""
     wins, losses, voids, net_units = calculate_result(pick_text)
-    url = f"{SUPABASE_URL}/rest/v1/results?alert_key=eq.{alert_key}"
+    url = f"{SUPABASE_URL}/rest/v1/results?alert_key=eq.{quote(alert_key, safe='')}"
     payload = {"pick": pick_text, "wins": wins, "losses": losses, "voids": voids, "net_units": net_units}
     async with session.patch(url, headers=SUPABASE_HEADERS, json=payload) as r:
         if r.status in (200, 204):
@@ -318,64 +288,6 @@ def parse_picks(text: str, post_date: date) -> list[dict]:
         if alert_key not in seen_keys:
             seen_keys.add(alert_key)
             picks.append({"match_time": match_dt, "player1": player1, "player2": player2, "pick": pick, "alert_key": alert_key, "league": league})
-
-    return picks
-
-
-def parse_picks_with_results(text: str, post_date: date) -> list[dict]:
-    """Parse ALL picks including those with result emojis for nightly sync."""
-    picks = []
-    now = EST_now()
-    today = now.date()
-    yesterday = today - timedelta(days=1)
-
-    pattern1 = re.compile(
-        r"(\d{1,2}:\d{2}\s*(?:am|pm))\s+"
-        r"(.+?)\s+vs\s+"
-        r"(.+?)\s+"
-        r"((?:OVER|UNDER|SPLIT|SplitDD|Split\s+DD|\w+\s+-\d+\.?\d*).*)$",
-        re.IGNORECASE | re.MULTILINE,
-    )
-    pattern2 = re.compile(
-        r"(\d{1,2}:\d{2}\s*(?:am|pm))\s+"
-        r"(\w+(?:\s+\w+)?)\s+"
-        r"(-\d+\.?\d*[^v]+?)\s+vs\s+"
-        r"(\w+(?:\s+\w+)?)(.*)$",
-        re.IGNORECASE | re.MULTILINE,
-    )
-
-    def resolve_match_dt(t, post_date):
-        match_dt = EST.localize(datetime(post_date.year, post_date.month, post_date.day, t.hour, t.minute))
-        if t.hour < 6 and post_date == yesterday:
-            # For nightly sync always push early morning to next day
-            next_day = post_date + timedelta(days=1)
-            return EST.localize(datetime(next_day.year, next_day.month, next_day.day, t.hour, t.minute))
-        return match_dt
-
-    seen_keys = set()
-    for m in pattern1.finditer(text):
-        time_str, player1, player2, pick = m.group(1).strip(), m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
-        try:
-            t = datetime.strptime(time_str.replace(" ", "").upper(), "%I:%M%p")
-            match_dt = resolve_match_dt(t, post_date)
-        except ValueError:
-            continue
-        alert_key = f"{match_dt.strftime('%Y%m%d')}-{match_dt.strftime('%H%M')}-{player1.lower().replace(' ', '')}v{player2.lower().replace(' ', '')}"
-        if alert_key not in seen_keys:
-            seen_keys.add(alert_key)
-            picks.append({"match_time": match_dt, "player1": player1, "player2": player2, "pick": pick, "alert_key": alert_key})
-
-    for m in pattern2.finditer(text):
-        time_str, player1, pick, player2 = m.group(1).strip(), m.group(2).strip(), m.group(3).strip(), m.group(4).strip()
-        try:
-            t = datetime.strptime(time_str.replace(" ", "").upper(), "%I:%M%p")
-            match_dt = resolve_match_dt(t, post_date)
-        except ValueError:
-            continue
-        alert_key = f"{match_dt.strftime('%Y%m%d')}-{match_dt.strftime('%H%M')}-{player1.lower().replace(' ', '')}v{player2.lower().replace(' ', '')}"
-        if alert_key not in seen_keys:
-            seen_keys.add(alert_key)
-            picks.append({"match_time": match_dt, "player1": player1, "player2": player2, "pick": pick, "alert_key": alert_key})
 
     return picks
 
@@ -652,45 +564,201 @@ async def send_alerts(session: aiohttp.ClientSession, guild_id: str, pending: li
             await post_free_pick_alert(session, row, match_dt)
 
 
-# ── Nightly results sync ──────────────────────────────────────────────────────
+# ── Results reconcile (replaces the nightly results sync) ────────────────────
+# `results` is a mirror of the picks channel. Every RECONCILE_INTERVAL_SECONDS (and once
+# at startup) the last RECONCILE_DAYS days of the channel are read again and the table is
+# brought in line: new results are inserted, changed ones updated. Nothing depends on a
+# single minute of the day, and results the capper adds or edits hours later are picked
+# up on the next pass. Parsing lives in tt_parse.py.
+#
+#   RECONCILE_DAYS=8              days of channel history to read (set e.g. 40 once to backfill)
+#   RECONCILE_INTERVAL_SECONDS=900
+#   RECONCILE_PRUNE=              empty = never delete | dry = only list stale rows | delete = remove them
+#                                 "stale" = rows inside the window that no longer match any line of
+#                                 the channel (for example copies made by the old next-day rule)
 
-async def nightly_results_sync(session: aiohttp.ClientSession):
-    print("🌙 Running nightly results sync...")
-    messages = await get_channel_messages(session)
-    today = EST_now().date()
-    yesterday = today - timedelta(days=1)
+RECONCILE_DAYS = int(os.environ.get("RECONCILE_DAYS", "8"))
+RECONCILE_INTERVAL_SECONDS = int(os.environ.get("RECONCILE_INTERVAL_SECONDS", "900"))
+RECONCILE_PRUNE = os.environ.get("RECONCILE_PRUNE", "").strip().lower()
 
-    existing_results = await db_get_existing_result_keys(session, today)
-    saved = 0
-    updated = 0
+_reconcile_lock = asyncio.Lock()
+_reported_generic_keys: set = set()
+_reported_stale_keys: set = set()
 
-    for msg in messages:
-        if msg.get("author", {}).get("bot"):
-            continue
-        post_dt = datetime.fromisoformat(msg["timestamp"].replace("Z", "+00:00")).astimezone(EST)
-        post_date = post_dt.date()
-        if post_date < yesterday:
-            break
-        if post_date not in (today, yesterday):
-            continue
-        content = msg.get("content", "")
-        if not content.strip():
-            continue
 
-        picks = parse_picks_with_results(content, post_date)
-
-        for pick in picks:
-            if not has_result(pick.get("pick", "")):
+async def get_channel_messages_since(session: aiohttp.ClientSession, since_utc: datetime) -> list:
+    """Messages of the picks channel newer than since_utc (newest first, paginated)."""
+    messages: list = []
+    before = None
+    for _ in range(20):
+        url = f"{DISCORD_API}/channels/{PICKS_CHANNEL_ID}/messages?limit=100"
+        if before:
+            url += f"&before={before}"
+        async with session.get(url, headers=DISCORD_HEADERS) as r:
+            if r.status == 429:
+                data = await r.json()
+                await asyncio.sleep(min(float(data.get("retry_after", 1)), 10))
                 continue
-            key = pick["alert_key"]
-            if key not in existing_results:
-                await db_insert_result(session, pick)
-                saved += 1
-            else:
-                await db_update_result(session, key, pick["pick"])
-                updated += 1
+            if r.status != 200:
+                raise RuntimeError(f"Discord messages fetch failed: {r.status}")
+            batch = await r.json()
+        if not batch:
+            break
+        messages.extend(batch)
+        oldest = datetime.fromisoformat(batch[-1]["timestamp"].replace("Z", "+00:00"))
+        if oldest < since_utc:
+            break
+        before = batch[-1]["id"]
+    return messages
 
-    print(f"🌙 Nightly sync complete: {saved} new results, {updated} updated.")
+
+async def db_get_results_between(session: aiohttp.ClientSession, start: date, end: date) -> list:
+    rows: list = []
+    offset = 0
+    while True:
+        url = (
+            f"{SUPABASE_URL}/rest/v1/results"
+            f"?select=alert_key,pick,wins,losses,voids,match_date"
+            f"&match_date=gte.{start.isoformat()}&match_date=lte.{end.isoformat()}"
+            f"&order=match_date.asc,alert_key.asc&limit=1000&offset={offset}"
+        )
+        async with session.get(url, headers=SUPABASE_HEADERS) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Supabase results fetch failed: {r.status}")
+            page = await r.json()
+        rows.extend(page)
+        if len(page) < 1000:
+            return rows
+        offset += 1000
+
+
+async def db_insert_results_bulk(session: aiohttp.ClientSession, picks: list) -> int:
+    """Insert many results with one request per 100 rows. Returns rows sent OK."""
+    saved = 0
+    url = f"{SUPABASE_URL}/rest/v1/results"
+    for i in range(0, len(picks), 100):
+        chunk = picks[i:i + 100]
+        payload = []
+        for pick in chunk:
+            wins, losses, voids, net_units = calculate_result(pick["pick"])
+            payload.append({
+                "match_date": pick["match_date"],
+                "match_time": pick["match_time"].isoformat(),
+                "player1": pick["player1"],
+                "player2": pick["player2"],
+                "pick": pick["pick"],
+                "wins": wins,
+                "losses": losses,
+                "voids": voids,
+                "net_units": net_units,
+                "alert_key": pick["alert_key"],
+            })
+        async with session.post(url, headers=SUPABASE_UPSERT_HEADERS, json=payload) as r:
+            if r.status in (200, 201):
+                saved += len(chunk)
+            else:
+                print(f"⚠️ Bulk results insert failed: {r.status} {await r.text()}")
+    return saved
+
+
+async def db_delete_result(session: aiohttp.ClientSession, alert_key: str) -> bool:
+    url = f"{SUPABASE_URL}/rest/v1/results?alert_key=eq.{quote(alert_key, safe='')}"
+    async with session.delete(url, headers=SUPABASE_HEADERS) as r:
+        return r.status in (200, 204)
+
+
+async def notify_admin(session: aiohttp.ClientSession, text: str):
+    url = f"{DISCORD_API}/channels/{ADMIN_RESULTS_CHANNEL_ID}/messages"
+    async with session.post(url, headers=DISCORD_HEADERS, json={"content": text[:1900]}) as r:
+        if r.status not in (200, 201):
+            print(f"⚠️ Admin notice failed: {r.status}")
+
+
+async def reconcile_results(session: aiohttp.ClientSession, days: int | None = None):
+    async with _reconcile_lock:
+        days = days or RECONCILE_DAYS
+        now = EST_now()
+        since_date = now.date() - timedelta(days=days)
+        messages = await get_channel_messages_since(session, (now - timedelta(days=days)).astimezone(pytz.utc))
+        if not messages:
+            print("⚠️ Reconcile: no messages read, skipping.")
+            return
+
+        desired = results_from_messages(messages, since_date=since_date)
+        existing_rows = await db_get_results_between(
+            session, since_date - timedelta(days=1), now.date() + timedelta(days=1)
+        )
+        existing = {row["alert_key"]: row for row in existing_rows}
+
+        new_rows, changed = [], []
+        for key, row in desired.items():
+            current = existing.get(key)
+            wins, losses, voids, _ = calculate_result(row["pick"])
+            if current is None:
+                new_rows.append(row)
+            elif (int(current["wins"]), int(current["losses"]), int(current["voids"])) != (wins, losses, voids):
+                changed.append(row)
+
+        inserted = await db_insert_results_bulk(session, new_rows) if new_rows else 0
+        for row in changed:
+            await db_update_result(session, row["alert_key"], row["pick"])
+
+        stale_from = (since_date + timedelta(days=1)).isoformat()
+        stale = sorted(
+            k for k, r in existing.items()
+            if k not in desired and r["match_date"] >= stale_from
+        )
+        deleted = 0
+        if stale and RECONCILE_PRUNE in ("dry", "delete") and (RECONCILE_PRUNE == "delete" or set(stale) != _reported_stale_keys):
+            _reported_stale_keys.clear()
+            _reported_stale_keys.update(stale)
+            if RECONCILE_PRUNE == "delete":
+                for key in stale:
+                    if await db_delete_result(session, key):
+                        deleted += 1
+            await notify_admin(
+                session,
+                f"🧹 Results reconcile ({RECONCILE_PRUNE}): {len(stale)} row(s) in `results` match no line of "
+                f"the picks channel" + (f", {deleted} deleted." if RECONCILE_PRUNE == "delete" else ".")
+                + "\n" + "\n".join(f"`{k}`" for k in stale[:25]) + ("\n…" if len(stale) > 25 else ""),
+            )
+
+        odd = [r for r in desired.values() if r["generic"] and r["key"] not in _reported_generic_keys]
+        if odd:
+            _reported_generic_keys.update(r["key"] for r in odd)
+            await notify_admin(
+                session,
+                "⚠️ Results saved from lines in an unusual format (check the wording):\n"
+                + "\n".join(f"`{r['match_date']}` {r['line'][:120]}" for r in odd[:15]),
+            )
+
+        print(
+            f"🔄 Reconcile ({days}d): {len(desired)} results in channel, {inserted} added, "
+            f"{len(changed)} updated, {len(stale)} stale{' (not deleted)' if stale and RECONCILE_PRUNE != 'delete' else ''}."
+        )
+
+
+async def safe_reconcile(session: aiohttp.ClientSession):
+    """Never lets a reconcile error stop the alert loop."""
+    try:
+        await reconcile_results(session)
+    except Exception as e:
+        print(f"⚠️ Reconcile failed: {e}")
+
+
+async def report_already_posted(session: aiohttp.ClientSession, title: str, day: date) -> bool:
+    """True when the results channel already holds this report from today. Survives restarts."""
+    url = f"{DISCORD_API}/channels/{RESULTS_CHANNEL_ID}/messages?limit=30"
+    async with session.get(url, headers=DISCORD_HEADERS) as r:
+        if r.status != 200:
+            return False
+        messages = await r.json()
+    for m in messages:
+        if title in m.get("content", ""):
+            posted = datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00")).astimezone(EST).date()
+            if posted == day:
+                return True
+    return False
 
 
 # ── Weekly report ─────────────────────────────────────────────────────────────
@@ -1418,7 +1486,9 @@ async def scanner_loop():
 
         last_cleanup_date = None
         weekly_report_sent = None
-        nightly_sync_done = None
+        last_reconcile = None
+        reconcile_task = None
+        report_retry_at = EST_now()
         monthly_report_sent = None
         welcomed_members: set = set()
         last_member_check = None
@@ -1436,11 +1506,14 @@ async def scanner_loop():
                     await db_cleanup_old_picks(session)
                     last_cleanup_date = today
 
-                # Nightly results sync — 11:30pm EST every day
-                is_nightly_time = now_est.hour == 23 and now_est.minute == 30
-                if is_nightly_time and nightly_sync_done != today:
-                    await nightly_results_sync(session)
-                    nightly_sync_done = today
+                # Results reconcile — mirrors the picks channel into `results` every 15 minutes
+                # (runs in the background so alerts are never delayed)
+                if (reconcile_task is None or reconcile_task.done()) and (
+                    last_reconcile is None
+                    or (now_est - last_reconcile).total_seconds() >= RECONCILE_INTERVAL_SECONDS
+                ):
+                    reconcile_task = asyncio.create_task(safe_reconcile(session))
+                    last_reconcile = now_est
 
                 # Auto-track results via BetsAPI every 5 minutes
                 if BETSAPI_TOKEN and (last_result_check is None or (now_est - last_result_check).total_seconds() >= 300):
@@ -1453,16 +1526,33 @@ async def scanner_loop():
                     welcomed_members = await check_new_members(session, guild_id, welcomed_members)
                     last_member_check = now_est
 
-                # Monthly report — 1st of each month at 8:00am EST
-                is_report_time = now_est.hour == 8 and now_est.minute < 1
-                if is_first_of_month and is_report_time and monthly_report_sent != today:
-                    await post_monthly_report(session)
-                    monthly_report_sent = today
+                # Reports — first loop at or after 8:00am EST (not only inside minute 8:00), and
+                # only if the results channel does not already hold today's report (restart-safe).
+                # Results are reconciled first so the numbers include late edits. A failed attempt
+                # is retried after 10 minutes.
+                is_report_time = now_est.hour >= 8 and now_est >= report_retry_at
 
-                # Weekly report — Monday at 8:00am EST (skip if already posted monthly)
+                # Monthly report — 1st of each month
+                if is_first_of_month and is_report_time and monthly_report_sent != today:
+                    try:
+                        if not await report_already_posted(session, "MONTHLY PERFORMANCE REPORT", today):
+                            await safe_reconcile(session)
+                            await post_monthly_report(session)
+                        monthly_report_sent = today
+                    except Exception as e:
+                        print(f"⚠️ Monthly report failed, retrying in 10 minutes: {e}")
+                        report_retry_at = now_est + timedelta(minutes=10)
+
+                # Weekly report — Monday (skip if the monthly report goes out instead)
                 if is_monday and not is_first_of_month and is_report_time and weekly_report_sent != today:
-                    await post_weekly_report(session)
-                    weekly_report_sent = today
+                    try:
+                        if not await report_already_posted(session, "WEEKLY PERFORMANCE REPORT", today):
+                            await safe_reconcile(session)
+                            await post_weekly_report(session)
+                        weekly_report_sent = today
+                    except Exception as e:
+                        print(f"⚠️ Weekly report failed, retrying in 10 minutes: {e}")
+                        report_retry_at = now_est + timedelta(minutes=10)
 
                 await asyncio.wait_for(
                     sync_picks_from_channel(session),

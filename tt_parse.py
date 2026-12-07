@@ -1,0 +1,230 @@
+"""Pure parsing helpers for the TT bot.
+
+No network, no environment variables: everything here can be unit-tested
+(see test_tt_parse.py).
+
+How a results post is read
+--------------------------
+* The capper posts one message per slate, with a header such as
+  "Thursday 12.03.26 EST", then one line per pick:
+      1:30am Adamus K. vs Nowak J. OVER ✅
+* Every pick of the message belongs to the header date (matches after midnight
+  included). If the header is missing or mistyped (year 2020, month 01...) the
+  date the message was posted is used instead. A header that is exactly one day
+  away from the post date is accepted: slates are sometimes posted the night
+  before.
+* A line is recorded as soon as it carries a result emoji (✅ ❌ 💀).
+* Lines in the usual shapes keep the exact alert_key the bot has always used, so
+  existing rows in Supabase are updated, never duplicated. Lines in any other
+  shape are still recorded (flagged ``generic=True``) so a result is never lost
+  silently; the bot reports them to the admin channel.
+"""
+import re
+from datetime import date, datetime, timedelta
+
+import pytz
+
+EST = pytz.timezone("US/Eastern")
+RESULT_EMOJI = ("✅", "❌", "💀")
+
+
+# ── Result calculation ────────────────────────────────────────────────────────
+
+def calculate_result(pick_text: str) -> tuple[int, int, int, float]:
+    """
+    Count wins, losses, voids and net units from pick text.
+    Rule: each ✅ = +1U, each ❌ = -1U, each 💀 = void (0U)
+    Emojis already reflect correct unit amounts (2U picks show ✅✅ etc.)
+    Voids: a 💀 with no ✅ or ❌ in the same component = void
+    """
+    components = re.split(r"\s+(?:AND|\+)\s+", pick_text, flags=re.IGNORECASE)
+    total_wins = 0
+    total_losses = 0
+    total_voids = 0
+
+    for component in components:
+        w = component.count("✅")
+        l = component.count("❌")
+        v = component.count("💀")
+        if v > 0 and w == 0 and l == 0:
+            total_voids += v
+        else:
+            total_wins += w
+            total_losses += l
+
+    net_units = float(total_wins - total_losses)
+    return total_wins, total_losses, total_voids, net_units
+
+
+def has_result(pick_text: str) -> bool:
+    return any(e in pick_text for e in RESULT_EMOJI)
+
+
+# ── Dates ─────────────────────────────────────────────────────────────────────
+
+_HEADER_RE = re.compile(
+    r"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\s+(\d{1,2})\.(\d{1,2})\.(\d{2,4})",
+    re.IGNORECASE,
+)
+
+
+def header_date(text: str, post_date: date) -> date:
+    """Date written in the post header (MM.DD.YY), or post_date when it is
+    missing, invalid or more than one day away from the day it was posted."""
+    m = _HEADER_RE.search(text[:300])
+    if not m:
+        return post_date
+    month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if year < 100:
+        year += 2000
+    try:
+        hdr = date(year, month, day)
+    except ValueError:
+        return post_date
+    return hdr if abs((hdr - post_date).days) <= 1 else post_date
+
+
+# ── Line parsing ──────────────────────────────────────────────────────────────
+
+# time at the start of a line (a league emoji or other symbols may come first);
+# am/pm is optional and no space is needed after it ("03:30pmJakub ...").
+_LINE_RE = re.compile(r"^[^\w]*(\d{1,2}):(\d{2})\s*([ap]m)?\s*(.*\S)\s*$", re.IGNORECASE)
+
+# "<p1> vs <p2> OVER ..." (same shapes the bot always accepted)
+_P1 = re.compile(
+    r"^(.+?)\s+vs\.?\s+(.+?)\s+"
+    r"((?:OVER|UNDER|SPLIT|SplitDD|Split\s+DD|\w+\s+-\d+\.?\d*).*)$",
+    re.IGNORECASE,
+)
+# "<p1> -2.5 first set vs <p2> ✅" (spread: the result comes after the opponent)
+_P2 = re.compile(
+    r"^(\w+(?:\s+\w+)?)\s+(-\d+\.?\d*[^v]+?)\s+vs\s+(\w+(?:\s+\w+)?)(.*)$",
+    re.IGNORECASE,
+)
+_VS_SPLIT = re.compile(r"\s+vs\.?\s+", re.IGNORECASE)
+_CUT = re.compile(r"(OVER|UNDER|LIVE|SPLIT|✅|❌|💀)", re.IGNORECASE)
+
+
+def _slug(name: str) -> str:
+    return name.lower().replace(" ", "")
+
+
+def _safe_slug(text: str) -> str:
+    """Slug for generic keys: letters, digits and dots only (safe inside a URL)."""
+    return re.sub(r"[^a-z0-9.]", "", text.lower())[:60]
+
+
+def _strip_emoji(text: str) -> str:
+    for e in RESULT_EMOJI:
+        text = text.replace(e, "")
+    return text.strip()
+
+
+def _minutes(hour: int, minute: int, ampm: str | None, prev: int | None) -> int | None:
+    """Minutes after midnight. Without am/pm the hour is placed after the
+    previous line of the post (picks are listed in time order)."""
+    if minute > 59 or hour > 23:
+        return None
+    if ampm:
+        ap = ampm.lower()
+        if hour > 12 or hour == 0:
+            return hour * 60 + minute
+        return ((hour % 12) + (12 if ap == "pm" else 0)) * 60 + minute
+    if hour == 0 or hour >= 13:
+        return hour * 60 + minute
+    am = (hour % 12) * 60 + minute
+    pm = am + 720
+    if prev is None:
+        return am
+    return am if am >= prev else pm
+
+
+def parse_result_lines(text: str, pick_date: date) -> list[dict]:
+    """Every pick line of one message, all dated pick_date.
+
+    Returns dicts with: key / alert_key, match_time (EST datetime), match_date,
+    player1, player2, pick (text of the line after the opponent/time, result
+    emoji included), generic (True when the line needed the fallback reader),
+    line (the original text)."""
+    rows: list[dict] = []
+    seen: set[str] = set()
+    prev: int | None = None
+
+    for raw in text.split("\n"):
+        m = _LINE_RE.match(raw)
+        if not m:
+            continue
+        hour, minute, ampm, rest = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
+        mins = _minutes(hour, minute, ampm, prev)
+        if mins is None:
+            continue
+        prev = mins
+        h24, mm = divmod(mins, 60)
+
+        generic = False
+        p1 = _P1.match(rest)
+        if p1:
+            player1, player2, pick = p1.group(1).strip(), p1.group(2).strip(), p1.group(3).strip()
+            slug1, slug2 = _slug(player1), _slug(player2)
+        else:
+            p2 = _P2.match(rest)
+            if p2:
+                player1, player2 = p2.group(1).strip(), p2.group(3).strip()
+                pick = (p2.group(2) + p2.group(4)).strip()
+                slug1, slug2 = _slug(player1), _slug(player2)
+            elif has_result(rest):
+                generic = True
+                parts = _VS_SPLIT.split(rest, maxsplit=1)
+                if len(parts) == 2:
+                    player1 = _strip_emoji(parts[0])
+                    cut = _CUT.search(parts[1])
+                    player2 = (parts[1][: cut.start()] if cut else parts[1]).strip()
+                else:
+                    player1, player2 = _strip_emoji(rest), ""
+                pick = rest
+                slug1, slug2 = _safe_slug(player1), _safe_slug(player2)
+            else:
+                continue  # no result yet and not a standard line: nothing to record
+
+        key = f"{pick_date:%Y%m%d}-{h24:02d}{mm:02d}-{slug1}v{slug2}"
+        if key in seen:
+            continue
+        seen.add(key)
+        rows.append({
+            "key": key,
+            "alert_key": key,
+            "match_time": EST.localize(datetime(pick_date.year, pick_date.month, pick_date.day, h24, mm)),
+            "match_date": pick_date.isoformat(),
+            "player1": player1,
+            "player2": player2,
+            "pick": pick,
+            "generic": generic,
+            "line": raw.strip(),
+        })
+    return rows
+
+
+def results_from_messages(messages: list[dict], since_date: date | None = None) -> dict[str, dict]:
+    """alert_key -> row for every pick that already has a result, across the
+    given Discord messages (any order). A later message wins when two messages
+    carry the same key."""
+    dated = []
+    for msg in messages:
+        if msg.get("author", {}).get("bot"):
+            continue
+        content = msg.get("content", "")
+        if not content.strip():
+            continue
+        ts = datetime.fromisoformat(msg["timestamp"].replace("Z", "+00:00"))
+        dated.append((ts, content))
+    dated.sort(key=lambda x: x[0])
+
+    out: dict[str, dict] = {}
+    for ts, content in dated:
+        post_date = ts.astimezone(EST).date()
+        if since_date and post_date < since_date:
+            continue
+        for row in parse_result_lines(content, header_date(content, post_date)):
+            if has_result(row["pick"]):
+                out[row["key"]] = row
+    return out

@@ -1,0 +1,294 @@
+"""Tests for tt_parse, built from real posts of #table-tennis-picks (Dec 3-4, 2026)
+and from the odd lines found in Nov 2026. Run: python -m pytest -q"""
+from datetime import date
+
+from tt_parse import (
+    calculate_result,
+    has_result,
+    header_date,
+    parse_result_lines,
+    results_from_messages,
+)
+
+HEADER = (
+    "{day} {md}.26  🕰️ EST\n\n"
+    "(ALL ARE OVER 73.5-76.5 POINTS Unless specified UNDER 74.5-79.5)     @everyone \n"
+    "DDs on the low over 🚨\nAll plays are 1 Unit\n\n"
+    "✅ =Bang\n❌= Didn’t hit\n💀 = no lines\n\n"
+)
+
+THU_AM = HEADER.format(day="Thursday", md="12.03") + """1:30am Adamus K. vs Nowak J. OVER ✅
+
+1:35am Minda M. vs Linek A. OVER❌
+
+2:25am Solilo D. vs Linek A. OVER❌
+
+2:55am Warpas B. vs Wisniewski B. OVER ✅
+
+3:30am Sulava L. vs Pleskot J. OVER✅
+
+4:30am Revay R. vs Wawrosz P. OVER ❌
+
+5:00am Sulkowski B. vs Linek A. OVER ❌
+
+6:00am Sulava L. vs Pleskot J. OVER ✅
+
+7:40am Krupnik J. vs Raska M. OVER ✅
+
+7:45am Sulkowski B. vs Zochniak J. OVER✅
+
+8:15am Sikon M. vs Fira D. OVER ❌
+
+8:35am Minda M. vs Zochniak J. OVER ❌
+
+9:05am Brozek M. vs Vonasek J. OVER ❌
+
+9:10am Adamus K. vs Nowak J. OVER ❌
+
+10:00am Bucko D. vs Guzy K. OVER ✅
+
+10:00am Vejvoda V. vs Klement M. OVER✅
+
+10:55am Kadavy O. vs Flicek T. OVER ❌
+
+11:05am Krcil T. vs Pesout P. OVER ❌
+
+11:30am Postelt T. vs Kanera J. OVER ✅
+
+12:00pm Vavrecka M. vs Prikasky L. OVER ✅"""
+
+THU_PM = HEADER.format(day="Thursday", md="12.03") + """02:00pm Miroslav Sochor vs Ondrej Fiklik OVER❌
+
+03:55pm Michal Machelski vs Jakub Skorupa OVER✅
+
+04:00pm Pavel Fojt vs Tomas Dousa OVER✅
+
+05:05pm Danylo Us vs Dmitriy Kim over ✅and splitDD✅
+
+06:10pm Krzysztof Bladziak vs Arkadiusz Skupinski OVER❌
+
+06:35pm Arkadiusz Mugowski vs Filip Kujawa OVER✅
+
+06:40pm Jacek Zelezik vs Jakub Skorupa OVER✅
+
+08:30pm Jiri Ruzicka vs Richard Wagner OVER❌
+
+08:45pm Marek Tkocz vs Marian Lebek OVER❌
+
+09:55pm Michal Machelski vs Jakub Skorupa OVER❌
+
+11:00pm Adrian Wiecek vs Piotr Cyrnek OVER✅"""
+
+FRI_AM = HEADER.replace("✅ =Bang\n❌= Didn’t hit\n💀 = no lines\n\n", "").format(
+    day="Friday", md="12.04"
+) + """10:30am Prokupek J. vs Plachy J. OVER ❌
+
+10:30am Heczko M. vs Levicky J. OVER ❌
+
+11:00am Vavrecka R. vs Heczko M. OVER ❌
+
+11:10am Pawlik C. vs Oracz J. OVER ❌
+
+11:30am Szymanski M. vs Guzy K. OVER ✅
+
+11:45am Volny J. vs Baros K. OVER ✅
+
+12:30pm Hasmanda R. vs Stefek M. OVER ❌"""
+
+FRI_PM = HEADER.replace("✅ =Bang\n❌= Didn’t hit\n💀 = no lines\n\n", "").format(
+    day="Friday", md="12.04"
+) + """01:10pm Vladyslav Mishchenko vs Andrii Hrabskyi OVER❌
+
+01:30pm Blazej Gola vs Krzysztof Zapala UNDER✅
+
+02:00pm Pawel Kos vs Karol Guzy OVER❌
+
+02:00pm Daniel Zelezny vs Jaroslav Dohnal OVER✅
+
+02:30pm Marcel Heczko vs Jakub Levicky OVER❌
+
+03:30pmJakub Levicky vs Samuel Byrtus OVER✅
+
+03:30pm guzy vs Zapala over ❌
+
+03:45pm Ivan Heuman vs Jakub Travnicek OVER❌
+
+04:00pm Samuel Byrtus vs Marcel Heczko OVER✅
+
+04:30pm Matej Becak vs Jakub Levicky OVER✅
+
+05:15pm Ales Cizek vs Jakub Travnicek OVER✅
+
+05:55pm Grzegorz Sawicki vs Robert Szymik -2.5 first set ✅
+
+06:50pm Cezary Pawlik vs Jacek Oracz OVER✅
+
+09:30pm Bayer vs Tuma OVER✅
+
+11:25pm Adrian Eliasz vs Miroslaw Piecowski OVER✅"""
+
+
+def msg(content, iso, bot=False):
+    return {"content": content, "timestamp": iso, "author": {"bot": bot}}
+
+
+# timestamps are UTC; EST = UTC-5 in December
+THU_AM_MSG = msg(THU_AM, "2026-12-03T10:00:54.932000+00:00")
+THU_PM_MSG = msg(THU_PM, "2026-12-03T18:31:22.166000+00:00")
+FRI_AM_MSG = msg(FRI_AM, "2026-12-04T15:05:55.520000+00:00")
+FRI_PM_MSG = msg(FRI_PM, "2026-12-04T17:50:17.760000+00:00")
+
+
+def totals(rows):
+    w = l = v = 0
+    for r in rows:
+        a, b, c, _ = calculate_result(r["pick"])
+        w, l, v = w + a, l + b, v + c
+    return w, l, v
+
+
+def by_date(rows):
+    out = {}
+    for r in rows:
+        out.setdefault(r["match_date"], []).append(r)
+    return out
+
+
+# ── The week of Nov 30 - Dec 6: totals must match what Discord says ───────────
+
+def test_thursday_and_friday_totals_match_discord():
+    rows = results_from_messages([THU_AM_MSG, THU_PM_MSG, FRI_AM_MSG, FRI_PM_MSG])
+    days = by_date(rows.values())
+    assert set(days) == {"2026-12-03", "2026-12-04"}
+    assert totals(days["2026-12-03"]) == (17, 15, 0)
+    assert totals(days["2026-12-04"]) == (12, 10, 0)  # real Friday is +2
+
+
+def test_early_morning_picks_stay_on_the_post_date():
+    """Bug 1: Thursday's 1:30am-5:00am picks were copied onto Friday."""
+    rows = results_from_messages([THU_AM_MSG])
+    assert all(k.startswith("20261203-") for k in rows)
+    assert "20261203-0130-adamusk.vnowakj." in rows
+    assert not any(k.startswith("20261204-") for k in rows)
+
+
+def test_same_result_whether_message_is_read_today_or_next_day():
+    """Reading is stateless: re-reading a post later cannot create new keys."""
+    a = results_from_messages([THU_AM_MSG, THU_PM_MSG])
+    b = results_from_messages([THU_AM_MSG, THU_PM_MSG, FRI_AM_MSG, FRI_PM_MSG])
+    assert set(a) <= set(b)
+    assert {k for k in b if k.startswith("20261203-")} == set(a)
+
+
+def test_keys_stay_compatible_with_rows_already_in_supabase():
+    """Keys taken from the real `results` table, so updates hit the old rows."""
+    rows = results_from_messages([THU_AM_MSG, THU_PM_MSG, FRI_AM_MSG, FRI_PM_MSG])
+    for key in (
+        "20261203-0130-adamusk.vnowakj.",
+        "20261203-0910-adamusk.vnowakj.",
+        "20261203-0135-mindam.vlineka.",
+        "20261204-1110-pawlikc.voraczj.",
+        "20261204-1850-cezarypawlikvjacekoracz",
+    ):
+        assert key in rows, key
+
+
+# ── Bug 3: no space after pm ──────────────────────────────────────────────────
+
+def test_time_glued_to_the_name_is_read():
+    rows = parse_result_lines("03:30pmJakub Levicky vs Samuel Byrtus OVER✅", date(2026, 12, 4))
+    assert len(rows) == 1
+    assert rows[0]["key"] == "20261204-1530-jakublevickyvsamuelbyrtus"
+    assert totals(rows) == (1, 0, 0)
+
+
+# ── Bug 2: result after the opponent in spread picks ─────────────────────────
+
+def test_spread_pick_keeps_its_result():
+    rows = results_from_messages([
+        msg(
+            HEADER.format(day="Saturday", md="12.05")
+            + "03:10pm Szymik -2.5 first set vs Michalski ✅\n\n"
+            + "07:30pm Szymik -2.5 first set vs Michalski ✅",
+            "2026-12-05T18:38:10+00:00",
+        )
+    ])
+    assert sorted(rows) == [
+        "20261205-1510-szymikvmichalski",
+        "20261205-1930-szymikvmichalski",
+    ]
+    assert totals(rows.values()) == (2, 0, 0)
+
+
+def test_pending_spread_pick_is_not_recorded():
+    assert results_from_messages([msg("03:10pm Szymik -2.5 first set vs Michalski ", "2026-12-05T18:38:10+00:00")]) == {}
+
+
+# ── Odd lines found in November: recorded through the fallback, never lost ───
+
+NOV_ODD = [
+    ("Duch vs Zapala LIVE✅", (1, 0, 0)),
+    ("Rudomina vs Zochniak💀", (0, 0, 1)),
+    ("Danylo -2.5 set 4 now +170 ✅", (1, 0, 0)),
+    ("Krupnik Sr L. vs Mandrysz F. ✅", (1, 0, 0)),
+    ("Kolodziej K. Kapik K. OVER ✅", (1, 0, 0)),
+    ("Mariusz Zwolinski vs Bartlomiej Mrugala pVER💀", (0, 0, 1)),
+]
+
+
+def test_odd_lines_are_recorded_and_flagged():
+    for body, expected in NOV_ODD:
+        rows = [r for r in parse_result_lines("1:00pm " + body, date(2026, 11, 10)) if has_result(r["pick"])]
+        assert len(rows) == 1, body
+        assert totals(rows) == expected, body
+        assert rows[0]["generic"] is True, body
+        assert all(c.isalnum() or c == "." or c == "-" for c in rows[0]["key"]), rows[0]["key"]
+
+
+def test_missing_ampm_is_placed_after_the_previous_line():
+    text = "08:30pm Cermak vs Bayer OVER ✅\n09:45 Hura vs Napirko over❌ and split dd❌❌❌"
+    rows = parse_result_lines(text, date(2026, 11, 11))
+    assert [r["match_time"].strftime("%H:%M") for r in rows] == ["20:30", "21:45"]
+    assert totals(rows) == (1, 4, 0)
+
+
+def test_lines_without_time_or_result_are_ignored():
+    text = HEADER.format(day="Monday", md="11.02") + "Good luck everyone"
+    assert parse_result_lines(text, date(2026, 11, 2)) == []
+
+
+# ── Header dates ──────────────────────────────────────────────────────────────
+
+def test_header_date_rules():
+    d = date
+    assert header_date("Thursday 12.03.26  🕰️ EST\n...", d(2026, 12, 3)) == d(2026, 12, 3)
+    # slate posted the night before: header is one day ahead
+    assert header_date("Monday 11.30.26  🕰️ EST", d(2026, 11, 29)) == d(2026, 11, 30)
+    # typos seen in the channel: wrong month, wrong year -> post date
+    assert header_date("Sunday 01.01.26", d(2026, 11, 1)) == d(2026, 11, 1)
+    assert header_date("Monday 11.02.20", d(2026, 11, 2)) == d(2026, 11, 2)
+    assert header_date("Friday 13.45.26", d(2026, 12, 4)) == d(2026, 12, 4)  # impossible date
+    assert header_date("no header at all", d(2026, 12, 4)) == d(2026, 12, 4)
+
+
+def test_slate_posted_the_night_before_is_dated_with_its_header():
+    body = HEADER.format(day="Monday", md="11.30") + "3:30am Revay R. vs Paril O. OVER ✅"
+    rows = results_from_messages([msg(body, "2026-11-30T03:30:00+00:00")])  # Sun 10:30pm EST
+    assert list(rows) == ["20261130-0330-revayr.vparilo."]
+
+
+# ── Other rules ───────────────────────────────────────────────────────────────
+
+def test_bot_messages_and_empty_messages_are_ignored():
+    assert results_from_messages([msg(THU_AM, "2026-12-03T10:00:00+00:00", bot=True)]) == {}
+    assert results_from_messages([msg("  ", "2026-12-03T10:00:00+00:00")]) == {}
+
+
+def test_since_date_skips_old_posts():
+    rows = results_from_messages([THU_AM_MSG, FRI_AM_MSG], since_date=date(2026, 12, 4))
+    assert set(by_date(rows.values())) == {"2026-12-04"}
+
+
+def test_splitdd_line_counts_both_results():
+    rows = parse_result_lines("05:05pm Danylo Us vs Dmitriy Kim over ✅and splitDD✅", date(2026, 12, 3))
+    assert totals(rows) == (2, 0, 0)
