@@ -2,13 +2,21 @@
 and from the odd lines found in Nov 2026. Run: python -m pytest -q"""
 from datetime import date
 
+from datetime import datetime
+
+import pytz
+
 from tt_parse import (
     calculate_result,
     has_result,
     header_date,
+    header_date_or_none,
     parse_result_lines,
+    resolve_match_time,
     results_from_messages,
 )
+
+EST = pytz.timezone("US/Eastern")
 
 HEADER = (
     "{day} {md}.26  🕰️ EST\n\n"
@@ -292,3 +300,42 @@ def test_since_date_skips_old_posts():
 def test_splitdd_line_counts_both_results():
     rows = parse_result_lines("05:05pm Danylo Us vs Dmitriy Kim over ✅and splitDD✅", date(2026, 12, 3))
     assert totals(rows) == (2, 0, 0)
+
+
+# ── Slates posted the night before (alert scanner) ───────────────────────────
+
+def est(y, m, d, hh, mm):
+    return EST.localize(datetime(y, m, d, hh, mm))
+
+
+def test_night_before_slate_keeps_every_line_on_the_header_day():
+    """Posted Mon Dec 7 at 11pm with the header of Tue Dec 8: lines before AND after
+    6am belong to Tuesday, whatever the time of the scan (the 6am cut-off bug)."""
+    tuesday = date(2026, 12, 8)
+    for now in (est(2026, 12, 7, 23, 30), est(2026, 12, 8, 3, 0), est(2026, 12, 8, 6, 30)):
+        for hh, mm in ((0, 25), (1, 30), (5, 55), (6, 0), (7, 40), (10, 0), (21, 15)):
+            got = resolve_match_time(hh, mm, tuesday, now, explicit_date=True)
+            assert got == est(2026, 12, 8, hh, mm), (now, hh, mm)
+
+
+def test_without_a_header_the_old_guess_only_covers_the_early_hours():
+    """Documents why the header matters: with no header, a line from 6:00am on keeps
+    yesterday's date, so it is never alerted."""
+    monday = date(2026, 12, 7)
+    now = est(2026, 12, 8, 0, 30)
+    assert resolve_match_time(1, 30, monday, now) == est(2026, 12, 8, 1, 30)  # early hours: moved to today
+    assert resolve_match_time(7, 40, monday, now) == est(2026, 12, 7, 7, 40)  # 6am+: stays on yesterday
+
+
+def test_header_weekday_rescues_a_mistyped_date():
+    d = date
+    # posted Monday night, header says Tuesday but the numbers are wrong
+    assert header_date_or_none("Tuesday 12.08.20  🕰️ EST", d(2026, 12, 7)) == d(2026, 12, 8)
+    assert header_date_or_none("Tuesday 01.08.26", d(2026, 12, 7)) == d(2026, 12, 8)
+    # weekday of the post day itself
+    assert header_date_or_none("Monday 11.02.20", d(2026, 11, 2)) == d(2026, 11, 2)
+    # weekday more than a day away from the post: do not guess
+    assert header_date_or_none("Friday 01.01.20", d(2026, 12, 7)) is None
+    assert header_date_or_none("no header", d(2026, 12, 7)) is None
+    # a correct tomorrow header wins over everything
+    assert header_date_or_none("Tuesday 12.08.26", d(2026, 12, 7)) == d(2026, 12, 8)
