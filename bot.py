@@ -6,7 +6,13 @@ from datetime import datetime, date, timedelta
 import pytz
 from urllib.parse import quote
 
-from tt_parse import calculate_result, has_result, results_from_messages
+from tt_parse import (
+    calculate_result,
+    has_result,
+    header_date_or_none,
+    resolve_match_time,
+    results_from_messages,
+)
 
 # ── Config ──────────────────────────────────────────────────────────────────
 TOKEN = os.environ["DISCORD_TOKEN"]
@@ -208,8 +214,11 @@ async def db_update_result(session: aiohttp.ClientSession, alert_key: str, pick_
 
 # ── Pick parsing ─────────────────────────────────────────────────────────────
 
-def parse_picks(text: str, post_date: date) -> list[dict]:
-    """Parse picks WITHOUT result emojis for alerts."""
+def parse_picks(text: str, post_date: date, explicit_date: bool = False) -> list[dict]:
+    """Parse picks WITHOUT result emojis for alerts.
+
+    explicit_date=True when post_date is the date written in the post header: every
+    line then belongs to that day (needed for slates posted the night before)."""
     picks = []
     now = EST_now()
     today = now.date()
@@ -242,12 +251,7 @@ def parse_picks(text: str, post_date: date) -> list[dict]:
     )
 
     def resolve_match_dt(t, post_date):
-        match_dt = EST.localize(datetime(post_date.year, post_date.month, post_date.day, t.hour, t.minute))
-        if t.hour < 6 and post_date == yesterday:
-            candidate = EST.localize(datetime(today.year, today.month, today.day, t.hour, t.minute))
-            if candidate > now:
-                return candidate
-        return match_dt
+        return resolve_match_time(t.hour, t.minute, post_date, now, explicit_date)
 
     def get_line_league(match_start: int) -> str | None:
         """Get the league for the line containing this match position."""
@@ -411,7 +415,8 @@ async def sync_picks_from_channel(session: aiohttp.ClientSession):
         content = msg.get("content", "")
         if not content.strip():
             continue
-        picks = parse_picks(content, post_date)
+        header = header_date_or_none(content, post_date)
+        picks = parse_picks(content, header or post_date, explicit_date=header is not None)
         # Attach message ID to each pick so we can edit the message later
         for pick in picks:
             pick["discord_message_id"] = msg["id"]

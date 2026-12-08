@@ -63,25 +63,62 @@ def has_result(pick_text: str) -> bool:
 # ── Dates ─────────────────────────────────────────────────────────────────────
 
 _HEADER_RE = re.compile(
-    r"(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\s+(\d{1,2})\.(\d{1,2})\.(\d{2,4})",
+    r"(Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day\s+(\d{1,2})\.(\d{1,2})\.(\d{2,4})",
     re.IGNORECASE,
 )
+_WEEKDAYS = {"mon": 0, "tues": 1, "wednes": 2, "thurs": 3, "fri": 4, "satur": 5, "sun": 6}
 
 
-def header_date(text: str, post_date: date) -> date:
-    """Date written in the post header (MM.DD.YY), or post_date when it is
-    missing, invalid or more than one day away from the day it was posted."""
+def header_date_or_none(text: str, post_date: date) -> date | None:
+    """Date the post header names ("Tuesday 12.08.26", MM.DD.YY), or None.
+
+    * The written date is accepted when it is within one day of post_date (slates
+      are often posted the night before, so tomorrow's date is normal).
+    * If the numbers are mistyped (year 2020, month 01...) the weekday name still
+      identifies the day: the post date, the next day or the previous day.
+    * Otherwise None: the caller falls back to the post date."""
     m = _HEADER_RE.search(text[:300])
     if not m:
-        return post_date
-    month, day, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return None
+    weekday = _WEEKDAYS[m.group(1).lower()]
+    month, day, year = int(m.group(2)), int(m.group(3)), int(m.group(4))
     if year < 100:
         year += 2000
     try:
         hdr = date(year, month, day)
     except ValueError:
-        return post_date
-    return hdr if abs((hdr - post_date).days) <= 1 else post_date
+        hdr = None
+    if hdr is not None and abs((hdr - post_date).days) <= 1:
+        return hdr
+    for delta in (0, 1, -1):
+        cand = post_date + timedelta(days=delta)
+        if cand.weekday() == weekday:
+            return cand
+    return None
+
+
+def header_date(text: str, post_date: date) -> date:
+    """header_date_or_none, falling back to post_date."""
+    return header_date_or_none(text, post_date) or post_date
+
+
+def resolve_match_time(hour: int, minute: int, pick_date: date, now: datetime,
+                       explicit_date: bool = False) -> datetime:
+    """EST datetime of a pick line for the alert scanner.
+
+    explicit_date=True: pick_date comes from the post header, so the line belongs
+    to exactly that day, at any hour (this covers slates posted the night before).
+    Without a header the old guess applies: a post from yesterday with a line
+    before 6am means this morning, if that time is still ahead."""
+    match_dt = EST.localize(datetime(pick_date.year, pick_date.month, pick_date.day, hour, minute))
+    if explicit_date:
+        return match_dt
+    yesterday = now.date() - timedelta(days=1)
+    if hour < 6 and pick_date == yesterday:
+        candidate = EST.localize(datetime(now.year, now.month, now.day, hour, minute))
+        if candidate > now:
+            return candidate
+    return match_dt
 
 
 # ── Line parsing ──────────────────────────────────────────────────────────────
