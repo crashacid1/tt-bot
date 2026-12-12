@@ -1160,7 +1160,10 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
             session,
             f"✅ Backfill applied: {inserted} inserted, {corrected} corrected, {deleted} deleted."
             + (f" ⚠️ {problems} operations failed (see Render logs): run apply again, it only redoes what is missing."
-               if problems else " Remove the BACKFILL variable in Render."),
+               if problems else "")
+            + (" ⚠️ Stale rows were NOT deleted (over the 20% guard): the table still has duplicates."
+               if stale and not will_delete else "")
+            + ("" if (problems or (stale and not will_delete)) else " Remove the BACKFILL variable in Render."),
         )
         try:
             await update_alltime_tracker(session)
