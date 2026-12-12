@@ -210,7 +210,8 @@ async def db_update_result(session: aiohttp.ClientSession, alert_key: str, pick_
     wins, losses, voids, net_units = calculate_result(pick_text)
     url = f"{SUPABASE_URL}/rest/v1/results?alert_key=eq.{quote(alert_key, safe='')}"
     payload = {"pick": pick_text, "wins": wins, "losses": losses, "voids": voids, "net_units": net_units}
-    async with session.patch(url, headers=SUPABASE_HEADERS, json=payload) as r:
+    async with session.patch(url, headers=SUPABASE_HEADERS, json=payload,
+                             timeout=aiohttp.ClientTimeout(total=30)) as r:
         if r.status in (200, 204):
             print(f"✏️ Result updated: {alert_key}")
 
@@ -661,17 +662,21 @@ async def db_insert_results_bulk(session: aiohttp.ClientSession, picks: list) ->
                 "net_units": net_units,
                 "alert_key": pick["alert_key"],
             })
-        async with session.post(url, headers=SUPABASE_UPSERT_HEADERS, json=payload) as r:
-            if r.status in (200, 201):
-                saved += len(chunk)
-            else:
-                print(f"⚠️ Bulk results insert failed: {r.status} {await r.text()}")
+        try:
+            async with session.post(url, headers=SUPABASE_UPSERT_HEADERS, json=payload,
+                                    timeout=aiohttp.ClientTimeout(total=60)) as r:
+                if r.status in (200, 201):
+                    saved += len(chunk)
+                else:
+                    print(f"⚠️ Bulk results insert failed: {r.status} {await r.text()}")
+        except Exception as e:
+            print(f"⚠️ Bulk results insert error: {type(e).__name__}: {e}")
     return saved
 
 
 async def db_delete_result(session: aiohttp.ClientSession, alert_key: str) -> bool:
     url = f"{SUPABASE_URL}/rest/v1/results?alert_key=eq.{quote(alert_key, safe='')}"
-    async with session.delete(url, headers=SUPABASE_HEADERS) as r:
+    async with session.delete(url, headers=SUPABASE_HEADERS, timeout=aiohttp.ClientTimeout(total=30)) as r:
         return r.status in (200, 204)
 
 
@@ -1120,17 +1125,43 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
         if mode != "apply":
             return
 
+        will_delete = bool(stale) and not (len(stale) > 0.2 * max(len(existing), 1))
+        await notify_admin(
+            session,
+            f"⏳ Backfill apply STARTED: inserting {len(new_rows)}, correcting {len(changed)}, "
+            f"deleting {len(stale) if will_delete else 0}. It takes a few minutes: do NOT change Render "
+            "variables until the ✅ message arrives.",
+        )
         inserted = await db_insert_results_bulk(session, new_rows) if new_rows else 0
+        await notify_admin(session, f"Backfill: {inserted}/{len(new_rows)} rows inserted. Correcting and deleting next…")
+        corrected = update_errors = 0
         for row in changed:
-            await db_update_result(session, row["alert_key"], row["pick"])
-        deleted = 0
-        if stale and len(stale) > 0.2 * max(len(existing), 1):
+            try:
+                await db_update_result(session, row["alert_key"], row["pick"])
+                corrected += 1
+            except Exception as e:
+                update_errors += 1
+                print(f"⚠️ Update failed for {row['alert_key']}: {type(e).__name__}: {e}")
+        deleted = delete_errors = 0
+        if stale and not will_delete:
             await notify_admin(session, f"⛔ Backfill: {len(stale)} stale rows is over 20% of the table — NOT deleting. Review the list first.")
-        else:
+        elif stale:
             for key in stale:
-                if await db_delete_result(session, key):
-                    deleted += 1
-        await notify_admin(session, f"✅ Backfill applied: {inserted} inserted, {len(changed)} corrected, {deleted} deleted. Remove the BACKFILL variable in Render.")
+                try:
+                    if await db_delete_result(session, key):
+                        deleted += 1
+                    else:
+                        delete_errors += 1
+                except Exception as e:
+                    delete_errors += 1
+                    print(f"⚠️ Delete failed for {key}: {type(e).__name__}: {e}")
+        problems = (len(new_rows) - inserted) + update_errors + delete_errors
+        await notify_admin(
+            session,
+            f"✅ Backfill applied: {inserted} inserted, {corrected} corrected, {deleted} deleted."
+            + (f" ⚠️ {problems} operations failed (see Render logs): run apply again, it only redoes what is missing."
+               if problems else " Remove the BACKFILL variable in Render."),
+        )
         try:
             await update_alltime_tracker(session)
         except Exception as e:
@@ -1141,8 +1172,8 @@ async def safe_backfill(session: aiohttp.ClientSession, mode: str):
     try:
         await backfill_history(session, mode)
     except Exception as e:
-        print(f"⚠️ Backfill failed: {e}")
-        await notify_admin(session, f"⚠️ Backfill failed: {e}")
+        print(f"⚠️ Backfill failed: {type(e).__name__}: {e}")
+        await notify_admin(session, f"⚠️ Backfill failed: {type(e).__name__}: {e}")
 
 
 WELCOME_MESSAGE = """**Welcome to Offgrid Edge!** 🏓
