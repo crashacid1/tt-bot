@@ -145,6 +145,14 @@ _P2 = re.compile(
     r"^(\w+(?:\s+\w+)?)\s+(-\d+\.?\d*[^v]+?)\s+vs\s+(\w+(?:\s+\w+)?)(.*)$",
     re.IGNORECASE,
 )
+# "<p1> first set -2.5 vs <p2> ✅" (the spread wording before the opponent, "first set"/"1st set"/"set 1")
+_P3 = re.compile(
+    r"^(.+?)\s+((?:(?:first|1st)\s+set\s+|set\s*1\s+)?-\d+\.?\d*(?:\s+(?:first|1st)\s+set|\s+set\s*1)?)"
+    r"\s+vs\.?\s+(.+?)\s*((?:✅|❌|💀)+)$",
+    re.IGNORECASE,
+)
+# "<p1> vs <p2> ❌": no pick written at all. By house rule that is an OVER.
+_NO_PICK = re.compile(r"^([^\d]+?)\s+vs\.?\s+([^\d]+?)\s*((?:✅|❌)+)$", re.IGNORECASE)  # a bare 💀 stays flagged
 _VS_SPLIT = re.compile(r"\s+vs\.?\s+", re.IGNORECASE)
 _CUT = re.compile(r"(OVER|UNDER|LIVE|SPLIT|✅|❌|💀)", re.IGNORECASE)
 
@@ -280,6 +288,16 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
                 player1, player2 = p2.group(1).strip(), p2.group(3).strip()
                 pick = (p2.group(2) + p2.group(4)).strip()
                 slug1, slug2 = _slug(player1), _slug(player2)
+            elif _P3.match(rest):
+                p3 = _P3.match(rest)
+                player1, player2 = p3.group(1).strip(), p3.group(3).strip()
+                pick = f"{p3.group(2).strip()}{p3.group(4)}"
+                slug1, slug2 = _safe_slug(player1), _safe_slug(player2)
+            elif _NO_PICK.match(rest) and not re.search(r"\b(over|under|split|set|live|dd|lay)\b", rest, re.IGNORECASE):
+                np_ = _NO_PICK.match(rest)
+                player1, player2 = np_.group(1).strip(), np_.group(2).strip()
+                pick = f"OVER{np_.group(3)}"
+                slug1, slug2 = _safe_slug(player1), _safe_slug(player2)   # same key the generic reader gave it
             elif has_result(rest):
                 generic = True
                 parts = _VS_SPLIT.split(rest, maxsplit=1)

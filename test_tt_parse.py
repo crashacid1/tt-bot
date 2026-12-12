@@ -238,7 +238,6 @@ NOV_ODD = [
     ("Duch vs Zapala LIVE✅", (1, 0, 0)),
     ("Rudomina vs Zochniak💀", (0, 0, 1)),
     ("Danylo -2.5 set 4 now +170 ✅", (1, 0, 0)),
-    ("Krupnik Sr L. vs Mandrysz F. ✅", (1, 0, 0)),
     ("Kolodziej K. Kapik K. OVER ✅", (1, 0, 0)),
     ("Mariusz Zwolinski vs Bartlomiej Mrugala pVER💀", (0, 0, 1)),
 ]
@@ -476,3 +475,16 @@ def test_pending_pick_without_result_is_not_saved():
     text = HEADER.format(day="Wednesday", md="07.22") + "11:30am Radim Urbaniec vs Michal Kratochvil\n"
     msg = {"author": {}, "timestamp": "2026-07-22T15:00:00+00:00", "content": text}
     assert results_from_messages([msg]) == {}
+
+
+def test_line_without_pick_is_an_over_and_first_set_spread_is_read():
+    rows = parse_result_lines("07:30pm Marian Brunner vs Andrzej Krezel❌", date(2026, 12, 8))
+    assert rows[0]["pick"] == "OVER❌" and rows[0]["generic"] is False
+    assert totals(rows) == (0, 1, 0)
+    rows = parse_result_lines("04:20pm Robert Szymik first set -2.5 vs Jakub Michalski✅", date(2026, 12, 11))
+    assert rows[0]["generic"] is False and rows[0]["key"].endswith("-robertszymikvjakubmichalski")
+    assert rows[0]["pick"] == "first set -2.5✅" and totals(rows) == (1, 0, 0)
+    rows = parse_result_lines("1:00pm Krupnik Sr L. vs Mandrysz F. ✅", date(2026, 11, 10))
+    assert rows[0]["pick"] == "OVER✅" and totals(rows) == (1, 0, 0)
+    # a bare void without a pick is still flagged for a human to look at
+    assert parse_result_lines("1:00pm Rudomina vs Zochniak💀", date(2026, 11, 10))[0]["generic"] is True
