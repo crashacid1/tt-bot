@@ -339,3 +339,11 @@ def test_header_weekday_rescues_a_mistyped_date():
     assert header_date_or_none("no header", d(2026, 12, 7)) is None
     # a correct tomorrow header wins over everything
     assert header_date_or_none("Tuesday 12.08.26", d(2026, 12, 7)) == d(2026, 12, 8)
+
+
+def test_unparsed_result_lines_flags_unknown_formats_but_not_legend():
+    from tt_parse import unparsed_result_lines
+    msg = {"author": {}, "timestamp": "2026-03-02T12:00:00+00:00",
+           "content": HEADER.format(day="Monday", md="03.02") + "1:30am Adamus K. vs Nowak J. OVER ✅\nAdamus K. over 74.5 ❌\n"}
+    out = unparsed_result_lines([msg])
+    assert out == [("2026-03-02", "Adamus K. over 74.5 ❌")]

@@ -6,12 +6,15 @@ from datetime import datetime, date, timedelta
 import pytz
 from urllib.parse import quote
 
+from tt_stats import build_alltime_text, build_yearly_text, previous_year_range, signed, summarize
+
 from tt_parse import (
     calculate_result,
     has_result,
     header_date_or_none,
     resolve_match_time,
     results_from_messages,
+    unparsed_result_lines,
 )
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -591,11 +594,11 @@ _reported_generic_keys: set = set()
 _reported_stale_keys: set = set()
 
 
-async def get_channel_messages_since(session: aiohttp.ClientSession, since_utc: datetime) -> list:
+async def get_channel_messages_since(session: aiohttp.ClientSession, since_utc: datetime, max_pages: int = 20) -> list:
     """Messages of the picks channel newer than since_utc (newest first, paginated)."""
     messages: list = []
     before = None
-    for _ in range(20):
+    for _ in range(max_pages):
         url = f"{DISCORD_API}/channels/{PICKS_CHANNEL_ID}/messages?limit=100"
         if before:
             url += f"&before={before}"
@@ -769,19 +772,9 @@ async def report_already_posted(session: aiohttp.ClientSession, title: str, day:
 # ── Weekly report ─────────────────────────────────────────────────────────────
 
 async def fetch_week_results(session: aiohttp.ClientSession, monday: date, sunday: date) -> list:
-    url = (
-        f"{SUPABASE_URL}/rest/v1/results"
-        f"?select=*"
-        f"&match_date=gte.{monday.isoformat()}"
-        f"&match_date=lte.{sunday.isoformat()}"
-        f"&order=match_time.asc"
-        f"&limit=1000"
-    )
-    async with session.get(url, headers=SUPABASE_HEADERS) as r:
-        if r.status != 200:
-            print(f"⚠️ Failed to fetch week results: {r.status}")
-            return []
-        return await r.json()
+    # Paginated: a single request is capped by Supabase (1000 rows by default). Raises on failure
+    # so the caller retries instead of publishing a report built from nothing.
+    return await db_get_results_between(session, monday, sunday)
 
 
 async def post_weekly_report(session: aiohttp.ClientSession):
@@ -847,19 +840,8 @@ async def post_weekly_report(session: aiohttp.ClientSession):
 
 
 async def fetch_month_results(session: aiohttp.ClientSession, first_day: date, last_day: date) -> list:
-    url = (
-        f"{SUPABASE_URL}/rest/v1/results"
-        f"?select=*"
-        f"&match_date=gte.{first_day.isoformat()}"
-        f"&match_date=lte.{last_day.isoformat()}"
-        f"&order=match_time.asc"
-        f"&limit=5000"
-    )
-    async with session.get(url, headers=SUPABASE_HEADERS) as r:
-        if r.status != 200:
-            print(f"⚠️ Failed to fetch month results: {r.status}")
-            return []
-        return await r.json()
+    # Paginated: a month holds ~4,500 rows, far above the 1000-row cap of one Supabase request.
+    return await db_get_results_between(session, first_day, last_day)
 
 
 async def post_monthly_report(session: aiohttp.ClientSession):
@@ -933,6 +915,189 @@ async def post_monthly_report(session: aiohttp.ClientSession):
         else:
             text = await r.text()
             print(f"⚠️ Failed to post monthly report: {r.status} {text}")
+
+
+# ── All-time tracker & yearly summary ────────────────────────────────────────
+
+# Defaults to the admin channel (where the bot reports errors) while the system is being tested.
+# Set ALLTIME_CHANNEL_ID to another channel id to move it, or to "off" to disable the tracker.
+ALLTIME_CHANNEL_ID = os.environ.get("ALLTIME_CHANNEL_ID", "").strip() or ADMIN_RESULTS_CHANNEL_ID
+if ALLTIME_CHANNEL_ID.lower() == "off":
+    ALLTIME_CHANNEL_ID = ""
+ALLTIME_TITLE = "ALL-TIME RECORD"
+_bot_user_id: str = ""
+
+
+async def get_bot_user_id(session: aiohttp.ClientSession) -> str:
+    global _bot_user_id
+    if not _bot_user_id:
+        async with session.get(f"{DISCORD_API}/users/@me", headers=DISCORD_HEADERS) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Discord /users/@me failed: {r.status}")
+            _bot_user_id = (await r.json())["id"]
+    return _bot_user_id
+
+
+async def update_alltime_tracker(session: aiohttp.ClientSession):
+    """Keep ONE message in the all-time channel up to date: edit the bot's own tracker message
+    if it exists, otherwise post it. Survives restarts (the message is found by title + author)."""
+    if not ALLTIME_CHANNEL_ID:
+        return
+    rows = await db_get_results_between(session, date(2000, 1, 1), EST_now().date())
+    if not rows:
+        print("⚠️ All-time tracker: results table is empty, nothing to post.")
+        return
+    text = build_alltime_text(rows, EST_now().strftime("%b %d, %Y %I:%M %p EST"))
+
+    bot_id = await get_bot_user_id(session)
+    url = f"{DISCORD_API}/channels/{ALLTIME_CHANNEL_ID}/messages"
+    # The channel is shared with error notices, so look back through up to 300 messages
+    existing = None
+    before = ""
+    for _ in range(3):
+        page_url = f"{url}?limit=100" + (f"&before={before}" if before else "")
+        async with session.get(page_url, headers=DISCORD_HEADERS) as r:
+            if r.status != 200:
+                raise RuntimeError(f"All-time channel read failed: {r.status}")
+            messages = await r.json()
+        existing = next(
+            (m for m in messages if m.get("author", {}).get("id") == bot_id and ALLTIME_TITLE in m.get("content", "")),
+            None,
+        )
+        if existing or len(messages) < 100:
+            break
+        before = messages[-1]["id"]
+    if existing:
+        async with session.patch(f"{url}/{existing['id']}", headers=DISCORD_HEADERS, json={"content": text}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"All-time tracker edit failed: {r.status} {await r.text()}")
+        print("✅ All-time tracker updated.")
+    else:
+        async with session.post(url, headers=DISCORD_HEADERS, json={"content": text}) as r:
+            if r.status not in (200, 201):
+                raise RuntimeError(f"All-time tracker post failed: {r.status} {await r.text()}")
+        print("✅ All-time tracker posted.")
+
+
+async def post_yearly_report(session: aiohttp.ClientSession):
+    """Issued on January 1st for the previous calendar year."""
+    first_day, last_day = previous_year_range(EST_now().date())
+    print(f"📊 Building yearly report for {first_day} to {last_day}...")
+    rows = await db_get_results_between(session, first_day, last_day)
+    if not rows:
+        print("⚠️ No results found for last year.")
+        return
+    report = build_yearly_text(rows, first_day.year)
+    url = f"{DISCORD_API}/channels/{RESULTS_CHANNEL_ID}/messages"
+    async with session.post(url, headers=DISCORD_HEADERS, json={"content": report}) as r:
+        if r.status in (200, 201):
+            print("✅ Yearly report posted successfully.")
+        else:
+            raise RuntimeError(f"Yearly report post failed: {r.status} {await r.text()}")
+
+
+# ── Full-history backfill ────────────────────────────────────────────────────
+
+BACKFILL = os.environ.get("BACKFILL", "").strip().lower()  # "", "dry" (report only) or "apply"
+
+
+def _stats_rows(picks) -> list:
+    out = []
+    for p in picks:
+        w, l, v, _ = calculate_result(p["pick"])
+        out.append({"match_date": p["match_date"], "wins": w, "losses": l, "voids": v})
+    return out
+
+
+async def backfill_history(session: aiohttp.ClientSession, mode: str):
+    """Read the picks channel from its FIRST message, rebuild every result from the posts and
+    compare with `results`. dry: report to the admin channel only. apply: insert missing rows,
+    fix changed ones and delete rows that match no post (guarded), then refresh the tracker."""
+    async with _reconcile_lock:
+        now = EST_now()
+        messages = await get_channel_messages_since(session, datetime(2000, 1, 1, tzinfo=pytz.utc), max_pages=600)
+        if not messages:
+            await notify_admin(session, "⚠️ Backfill: no messages read from the picks channel.")
+            return
+        first_ts = min(datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00")) for m in messages)
+        desired = results_from_messages(messages)
+        existing_rows = await db_get_results_between(session, date(2000, 1, 1), now.date() + timedelta(days=1))
+        existing = {row["alert_key"]: row for row in existing_rows}
+
+        new_rows, changed = [], []
+        for key, row in desired.items():
+            cur = existing.get(key)
+            w, l, v, _ = calculate_result(row["pick"])
+            if cur is None:
+                new_rows.append(row)
+            elif (int(cur["wins"]), int(cur["losses"]), int(cur["voids"])) != (w, l, v):
+                changed.append(row)
+        stale = sorted(k for k in existing if k not in desired)
+        unparsed = unparsed_result_lines(messages)
+
+        disc_year = summarize([r for r in _stats_rows(desired.values()) if r["match_date"].startswith("2026")])
+        tab_year = summarize([r for r in existing_rows if str(r["match_date"]).startswith("2026")])
+        by_m_d, by_m_t = {}, {}
+        for r in _stats_rows(desired.values()):
+            by_m_d[r["match_date"][:7]] = by_m_d.get(r["match_date"][:7], 0) + r["wins"] - r["losses"]
+        for r in existing_rows:
+            k = str(r["match_date"])[:7]
+            by_m_t[k] = by_m_t.get(k, 0) + int(r["wins"]) - int(r["losses"])
+        months = sorted(set(by_m_d) | set(by_m_t))
+
+        lines = [
+            f"📚 **Backfill ({mode})** — {len(messages)} messages read since "
+            f"{first_ts.astimezone(EST):%b %d, %Y}",
+            f"**2026 from Discord:** {disc_year['wins']}W-{disc_year['losses']}L-{disc_year['voids']}V "
+            f"= **{signed(disc_year['net'])}** ({disc_year['win_rate']:.1f}%)",
+            f"**2026 in `results`:** {tab_year['wins']}W-{tab_year['losses']}L-{tab_year['voids']}V "
+            f"= **{signed(tab_year['net'])}**",
+            f"Missing in table: {len(new_rows)} · wrong result: {len(changed)} · "
+            f"in table but not in Discord: {len(stale)} · unreadable result lines: {len(unparsed)}",
+            "", "`month    discord   table`",
+        ]
+        for m in months:
+            d, t = by_m_d.get(m, 0), by_m_t.get(m, 0)
+            lines.append(f"`{m}  {signed(d):>7}  {signed(t):>6}`" + ("" if d == t else " ⚠️"))
+        await notify_admin(session, "\n".join(lines))
+        if unparsed:
+            await notify_admin(
+                session,
+                "⚠️ Result lines the parser could NOT read (the count above misses them):\n"
+                + "\n".join(f"`{d}` {ln[:110]}" for d, ln in unparsed[:12]) + ("\n…" if len(unparsed) > 12 else ""),
+            )
+        if stale:
+            await notify_admin(
+                session,
+                "🧹 In `results` but not in Discord (would be deleted by apply):\n"
+                + "\n".join(f"`{k}`" for k in stale[:25]) + ("\n…" if len(stale) > 25 else ""),
+            )
+        if mode != "apply":
+            return
+
+        inserted = await db_insert_results_bulk(session, new_rows) if new_rows else 0
+        for row in changed:
+            await db_update_result(session, row["alert_key"], row["pick"])
+        deleted = 0
+        if stale and len(stale) > 0.2 * max(len(existing), 1):
+            await notify_admin(session, f"⛔ Backfill: {len(stale)} stale rows is over 20% of the table — NOT deleting. Review the list first.")
+        else:
+            for key in stale:
+                if await db_delete_result(session, key):
+                    deleted += 1
+        await notify_admin(session, f"✅ Backfill applied: {inserted} inserted, {len(changed)} corrected, {deleted} deleted. Remove the BACKFILL variable in Render.")
+        try:
+            await update_alltime_tracker(session)
+        except Exception as e:
+            print(f"⚠️ Tracker refresh after backfill failed: {e}")
+
+
+async def safe_backfill(session: aiohttp.ClientSession, mode: str):
+    try:
+        await backfill_history(session, mode)
+    except Exception as e:
+        print(f"⚠️ Backfill failed: {e}")
+        await notify_admin(session, f"⚠️ Backfill failed: {e}")
 
 
 WELCOME_MESSAGE = """**Welcome to Offgrid Edge!** 🏓
@@ -1492,9 +1657,14 @@ async def scanner_loop():
         last_cleanup_date = None
         weekly_report_sent = None
         last_reconcile = None
+        backfill_task = None
+        if BACKFILL in ("dry", "apply"):
+            backfill_task = asyncio.create_task(safe_backfill(session, BACKFILL))
         reconcile_task = None
         report_retry_at = EST_now()
         monthly_report_sent = None
+        yearly_report_sent = None
+        alltime_updated = None
         welcomed_members: set = set()
         last_member_check = None
         last_result_check = None
@@ -1546,6 +1716,26 @@ async def scanner_loop():
                         monthly_report_sent = today
                     except Exception as e:
                         print(f"⚠️ Monthly report failed, retrying in 10 minutes: {e}")
+                        report_retry_at = now_est + timedelta(minutes=10)
+
+                # Yearly report — January 1st, for the previous year
+                if today.month == 1 and today.day == 1 and is_report_time and yearly_report_sent != today:
+                    try:
+                        if not await report_already_posted(session, "YEARLY PERFORMANCE REPORT", today):
+                            await safe_reconcile(session)
+                            await post_yearly_report(session)
+                        yearly_report_sent = today
+                    except Exception as e:
+                        print(f"⚠️ Yearly report failed, retrying in 10 minutes: {e}")
+                        report_retry_at = now_est + timedelta(minutes=10)
+
+                # All-time tracker — refreshed once a day after 8:00am EST (needs ALLTIME_CHANNEL_ID)
+                if ALLTIME_CHANNEL_ID and is_report_time and alltime_updated != today:
+                    try:
+                        await update_alltime_tracker(session)
+                        alltime_updated = today
+                    except Exception as e:
+                        print(f"⚠️ All-time tracker failed, retrying in 10 minutes: {e}")
                         report_retry_at = now_est + timedelta(minutes=10)
 
                 # Weekly report — Monday (skip if the monthly report goes out instead)
