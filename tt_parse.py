@@ -176,6 +176,40 @@ def _minutes(hour: int, minute: int, ampm: str | None, prev: int | None) -> int 
     return am if am >= prev else pm
 
 
+_LEGEND_LINE = re.compile(r"=\s*(bang|didn|no lines)|didn.?t hit", re.IGNORECASE)
+_ENDS_VS = re.compile(r"\bvs\.?\s*$", re.IGNORECASE)
+_STARTS_VS = re.compile(r"^\s*vs\.?\b", re.IGNORECASE)
+
+
+def logical_lines(text: str) -> list[str]:
+    """Physical lines of a post, with picks the capper wrapped onto two lines joined back into one:
+        01:20pm Jakub Glanowski vs        ->  01:20pm Jakub Glanowski vs Michal Minda OVER💀
+        Michal Minda OVER💀
+    A time-led line absorbs the IMMEDIATELY following line (no blank line between) when that line
+    has no time of its own, is not the legend, and either the first ends in "vs", the second starts
+    with "vs", or the first has no result yet and the second carries one."""
+    raw = text.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        line = raw[i]
+        nxt = raw[i + 1] if i + 1 < len(raw) else ""
+        if (
+            _LINE_RE.match(line)
+            and nxt.strip()
+            and not _LINE_RE.match(nxt)
+            and not _LEGEND_LINE.search(nxt)
+            and (_ENDS_VS.search(line.strip()) or _STARTS_VS.match(nxt)
+                 or (not has_result(line) and has_result(nxt)))
+        ):
+            out.append(line.rstrip() + " " + nxt.strip())
+            i += 2
+        else:
+            out.append(line)
+            i += 1
+    return out
+
+
 def parse_result_lines(text: str, pick_date: date) -> list[dict]:
     """Every pick line of one message, all dated pick_date.
 
@@ -187,7 +221,7 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
     seen: set[str] = set()
     prev: int | None = None
 
-    for raw in text.split("\n"):
+    for raw in logical_lines(text):
         m = _LINE_RE.match(raw)
         if not m:
             continue
@@ -284,7 +318,7 @@ def unparsed_result_lines(messages: list[dict]) -> list[tuple]:
         ts = datetime.fromisoformat(msg["timestamp"].replace("Z", "+00:00"))
         post_date = ts.astimezone(EST).date()
         parsed = {r["line"] for r in parse_result_lines(content, header_date(content, post_date))}
-        for raw in content.split("\n"):
+        for raw in logical_lines(content):
             line = raw.strip()
             if line and has_result(line) and line not in parsed and not _LEGEND.search(line):
                 out.append((post_date.isoformat(), line))
