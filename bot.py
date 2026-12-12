@@ -1076,11 +1076,28 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
                 + "\n".join(f"`{d}` {ln[:110]}" for d, ln in unparsed[:12]) + ("\n…" if len(unparsed) > 12 else ""),
             )
         if stale:
+            # Same time slot (YYYYMMDD-HHMM) as a pick that exists in Discord = the same pick under
+            # an older key (harmless: replaced by the new key). No match = orphan (duplicate or stray).
+            slots = {k[:13] for k in desired}
+            rekeyed = [k for k in stale if k[:13] in slots]
+            orphans = [k for k in stale if k[:13] not in slots]
+            early = sum(1 for k in orphans if k[9:13] < "0600")
+            per_month: dict = {}
+            for k in orphans:
+                per_month[k[:6]] = per_month.get(k[:6], 0) + 1
             await notify_admin(
                 session,
-                "🧹 In `results` but not in Discord (would be deleted by apply):\n"
-                + "\n".join(f"`{k}`" for k in stale[:25]) + ("\n…" if len(stale) > 25 else ""),
+                f"🧹 In `results` but not in Discord: **{len(stale)}**\n"
+                f"• {len(rekeyed)} share a time slot with a Discord pick (same pick, older key: safe to replace)\n"
+                f"• {len(orphans)} match nothing ({early} of them at 00:00-05:59, the old midnight duplicate bug)\n"
+                + "Orphans by month: " + ", ".join(f"{m[:4]}-{m[4:]}: {n}" for m, n in sorted(per_month.items())),
             )
+            if orphans:
+                await notify_admin(
+                    session,
+                    "Orphans (first 25, review before apply):\n"
+                    + "\n".join(f"`{k}`" for k in orphans[:25]) + ("\n…" if len(orphans) > 25 else ""),
+                )
         if mode != "apply":
             return
 
