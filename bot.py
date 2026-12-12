@@ -6,6 +6,8 @@ from datetime import datetime, date, timedelta
 import pytz
 from urllib.parse import quote
 
+from tt_stats import build_alltime_text, build_yearly_text, previous_year_range
+
 from tt_parse import (
     calculate_result,
     has_result,
@@ -769,19 +771,9 @@ async def report_already_posted(session: aiohttp.ClientSession, title: str, day:
 # ── Weekly report ─────────────────────────────────────────────────────────────
 
 async def fetch_week_results(session: aiohttp.ClientSession, monday: date, sunday: date) -> list:
-    url = (
-        f"{SUPABASE_URL}/rest/v1/results"
-        f"?select=*"
-        f"&match_date=gte.{monday.isoformat()}"
-        f"&match_date=lte.{sunday.isoformat()}"
-        f"&order=match_time.asc"
-        f"&limit=1000"
-    )
-    async with session.get(url, headers=SUPABASE_HEADERS) as r:
-        if r.status != 200:
-            print(f"⚠️ Failed to fetch week results: {r.status}")
-            return []
-        return await r.json()
+    # Paginated: a single request is capped by Supabase (1000 rows by default). Raises on failure
+    # so the caller retries instead of publishing a report built from nothing.
+    return await db_get_results_between(session, monday, sunday)
 
 
 async def post_weekly_report(session: aiohttp.ClientSession):
@@ -847,19 +839,8 @@ async def post_weekly_report(session: aiohttp.ClientSession):
 
 
 async def fetch_month_results(session: aiohttp.ClientSession, first_day: date, last_day: date) -> list:
-    url = (
-        f"{SUPABASE_URL}/rest/v1/results"
-        f"?select=*"
-        f"&match_date=gte.{first_day.isoformat()}"
-        f"&match_date=lte.{last_day.isoformat()}"
-        f"&order=match_time.asc"
-        f"&limit=5000"
-    )
-    async with session.get(url, headers=SUPABASE_HEADERS) as r:
-        if r.status != 200:
-            print(f"⚠️ Failed to fetch month results: {r.status}")
-            return []
-        return await r.json()
+    # Paginated: a month holds ~4,500 rows, far above the 1000-row cap of one Supabase request.
+    return await db_get_results_between(session, first_day, last_day)
 
 
 async def post_monthly_report(session: aiohttp.ClientSession):
@@ -933,6 +914,73 @@ async def post_monthly_report(session: aiohttp.ClientSession):
         else:
             text = await r.text()
             print(f"⚠️ Failed to post monthly report: {r.status} {text}")
+
+
+# ── All-time tracker & yearly summary ────────────────────────────────────────
+
+ALLTIME_CHANNEL_ID = os.environ.get("ALLTIME_CHANNEL_ID", "").strip()  # empty = tracker off
+ALLTIME_TITLE = "ALL-TIME RECORD"
+_bot_user_id: str = ""
+
+
+async def get_bot_user_id(session: aiohttp.ClientSession) -> str:
+    global _bot_user_id
+    if not _bot_user_id:
+        async with session.get(f"{DISCORD_API}/users/@me", headers=DISCORD_HEADERS) as r:
+            if r.status != 200:
+                raise RuntimeError(f"Discord /users/@me failed: {r.status}")
+            _bot_user_id = (await r.json())["id"]
+    return _bot_user_id
+
+
+async def update_alltime_tracker(session: aiohttp.ClientSession):
+    """Keep ONE message in the all-time channel up to date: edit the bot's own tracker message
+    if it exists, otherwise post it. Survives restarts (the message is found by title + author)."""
+    if not ALLTIME_CHANNEL_ID:
+        return
+    rows = await db_get_results_between(session, date(2000, 1, 1), EST_now().date())
+    if not rows:
+        print("⚠️ All-time tracker: results table is empty, nothing to post.")
+        return
+    text = build_alltime_text(rows, EST_now().strftime("%b %d, %Y %I:%M %p EST"))
+
+    bot_id = await get_bot_user_id(session)
+    url = f"{DISCORD_API}/channels/{ALLTIME_CHANNEL_ID}/messages"
+    async with session.get(f"{url}?limit=50", headers=DISCORD_HEADERS) as r:
+        if r.status != 200:
+            raise RuntimeError(f"All-time channel read failed: {r.status}")
+        messages = await r.json()
+    existing = next(
+        (m for m in messages if m.get("author", {}).get("id") == bot_id and ALLTIME_TITLE in m.get("content", "")),
+        None,
+    )
+    if existing:
+        async with session.patch(f"{url}/{existing['id']}", headers=DISCORD_HEADERS, json={"content": text}) as r:
+            if r.status != 200:
+                raise RuntimeError(f"All-time tracker edit failed: {r.status} {await r.text()}")
+        print("✅ All-time tracker updated.")
+    else:
+        async with session.post(url, headers=DISCORD_HEADERS, json={"content": text}) as r:
+            if r.status not in (200, 201):
+                raise RuntimeError(f"All-time tracker post failed: {r.status} {await r.text()}")
+        print("✅ All-time tracker posted.")
+
+
+async def post_yearly_report(session: aiohttp.ClientSession):
+    """Issued on January 1st for the previous calendar year."""
+    first_day, last_day = previous_year_range(EST_now().date())
+    print(f"📊 Building yearly report for {first_day} to {last_day}...")
+    rows = await db_get_results_between(session, first_day, last_day)
+    if not rows:
+        print("⚠️ No results found for last year.")
+        return
+    report = build_yearly_text(rows, first_day.year)
+    url = f"{DISCORD_API}/channels/{RESULTS_CHANNEL_ID}/messages"
+    async with session.post(url, headers=DISCORD_HEADERS, json={"content": report}) as r:
+        if r.status in (200, 201):
+            print("✅ Yearly report posted successfully.")
+        else:
+            raise RuntimeError(f"Yearly report post failed: {r.status} {await r.text()}")
 
 
 WELCOME_MESSAGE = """**Welcome to Offgrid Edge!** 🏓
@@ -1495,6 +1543,8 @@ async def scanner_loop():
         reconcile_task = None
         report_retry_at = EST_now()
         monthly_report_sent = None
+        yearly_report_sent = None
+        alltime_updated = None
         welcomed_members: set = set()
         last_member_check = None
         last_result_check = None
@@ -1546,6 +1596,26 @@ async def scanner_loop():
                         monthly_report_sent = today
                     except Exception as e:
                         print(f"⚠️ Monthly report failed, retrying in 10 minutes: {e}")
+                        report_retry_at = now_est + timedelta(minutes=10)
+
+                # Yearly report — January 1st, for the previous year
+                if today.month == 1 and today.day == 1 and is_report_time and yearly_report_sent != today:
+                    try:
+                        if not await report_already_posted(session, "YEARLY PERFORMANCE REPORT", today):
+                            await safe_reconcile(session)
+                            await post_yearly_report(session)
+                        yearly_report_sent = today
+                    except Exception as e:
+                        print(f"⚠️ Yearly report failed, retrying in 10 minutes: {e}")
+                        report_retry_at = now_est + timedelta(minutes=10)
+
+                # All-time tracker — refreshed once a day after 8:00am EST (needs ALLTIME_CHANNEL_ID)
+                if ALLTIME_CHANNEL_ID and is_report_time and alltime_updated != today:
+                    try:
+                        await update_alltime_tracker(session)
+                        alltime_updated = today
+                    except Exception as e:
+                        print(f"⚠️ All-time tracker failed, retrying in 10 minutes: {e}")
                         report_retry_at = now_est + timedelta(minutes=10)
 
                 # Weekly report — Monday (skip if the monthly report goes out instead)
