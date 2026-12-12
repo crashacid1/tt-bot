@@ -347,3 +347,38 @@ def test_unparsed_result_lines_flags_unknown_formats_but_not_legend():
            "content": HEADER.format(day="Monday", md="03.02") + "1:30am Adamus K. vs Nowak J. OVER ✅\nAdamus K. over 74.5 ❌\n"}
     out = unparsed_result_lines([msg])
     assert out == [("2026-03-02", "Adamus K. over 74.5 ❌")]
+
+
+WRAPPED = HEADER.format(day="Monday", md="09.21") + """01:20pm Jakub Glanowski vs 
+Michal Minda OVER💀
+
+01:20 PM Artur Szoltysek vs 
+Mariusz Zwolinski OVER💀
+
+02:00pm Roman Dvorak vs Pavel Kral OVER ✅
+03:10pm Adam Stanicek vs Jan Pavlik
+Split ❌❌. Over ✅✅
+04:00pm Tomas Bartos vs Ondrej Kral OVER
+"""
+
+
+def test_picks_wrapped_onto_two_lines_are_joined():
+    from tt_parse import unparsed_result_lines
+    rows = parse_result_lines(WRAPPED, date(2026, 9, 21))
+    by_key = {r["key"]: r for r in rows}
+    assert "20260921-1320-jakubglanowskivmichalminda" in by_key
+    assert "20260921-1320-artur" + "szoltysekvmariuszzwolinski" in by_key
+    assert has_result(by_key["20260921-1320-jakubglanowskivmichalminda"]["pick"])
+    assert calculate_result(by_key["20260921-1320-jakubglanowskivmichalminda"]["pick"])[2] == 1  # void
+    assert "20260921-1510-adamstanicekvjanpavlik" in by_key       # pick text on the next line
+    msg_ok = {"author": {}, "timestamp": "2026-09-21T14:00:00+00:00", "content": WRAPPED}
+    saved = results_from_messages([msg_ok])
+    assert "20260921-1600-tomasbartosvondrejkral" not in saved   # no result yet: nothing recorded
+    assert len(saved) == 4
+    msg = {"author": {}, "timestamp": "2026-09-21T14:00:00+00:00", "content": WRAPPED}
+    assert unparsed_result_lines([msg]) == []
+
+
+def test_legend_after_a_pending_pick_is_not_swallowed():
+    from tt_parse import logical_lines
+    assert logical_lines("01:20pm A B vs C D OVER\n✅ =Bang\n") == ["01:20pm A B vs C D OVER", "✅ =Bang", ""]
