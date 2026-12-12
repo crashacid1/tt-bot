@@ -254,7 +254,7 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
                 raw = f"{prev // 60}:{prev % 60:02d} {orig}"      # timeless pick: same time as the one above
                 m = _LINE_RE.match(raw)
             elif last_row is not None and len(orig) <= 160:
-                last_row["pick"] = f"{last_row['pick']} + {orig}"
+                last_row["pick"] = f"{last_row['pick']} + {orig}" if last_row["pick"] else orig
                 last_row.setdefault("attached", []).append(orig)
                 continue
             else:
@@ -292,8 +292,14 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
                 pick = rest
                 slug1, slug2 = _safe_slug(player1), _safe_slug(player2)
             else:
-                last_row = None
-                continue  # no result yet and not a standard line: nothing to record
+                parts = _VS_SPLIT.split(rest, maxsplit=1)
+                if len(parts) != 2:
+                    last_row = None
+                    continue  # no result yet and not a standard line: nothing to record
+                # "A vs B" with no pick text yet: keep it as a pending row so lines written below it
+                # (even after blank lines) attach to it. Never saved while it has no result.
+                player1, player2, pick = parts[0].strip(), parts[1].strip(), ""
+                slug1, slug2 = _slug(player1), _slug(player2)
 
         key = f"{pick_date:%Y%m%d}-{h24:02d}{mm:02d}-{slug1}v{slug2}"
         if key in seen:

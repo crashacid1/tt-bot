@@ -463,3 +463,16 @@ def test_dates_and_units_are_not_mistaken_for_times():
     from tt_parse import logical_lines
     for line in ["12.03.26 EST", "75.5-78.5 ✅", "2-3 UNIT SPLIT IF KOMAR WINS FIRST✅✅✅", "2U SPLIT ✅✅", "-2.5 first set ✅", "1U split ✅"]:
         assert parse_result_lines(line + "\n", date(2026, 3, 1)) == [], line
+
+
+def test_pick_text_after_several_blank_lines_still_joins_the_pick():
+    for gap in ("\n", "\n\n", "\n\n\n"):
+        rows = _picks("11:30am Radim Urbaniec vs Michal Kratochvil" + gap + "OVER✅\n", "Wednesday", "07.22", date(2026, 7, 22))
+        assert list(rows) == ["20260722-1130-radimurbaniecvmichalkratochvil"], gap
+        assert _net(rows["20260722-1130-radimurbaniecvmichalkratochvil"]) == (1, 0, 0), gap
+
+
+def test_pending_pick_without_result_is_not_saved():
+    text = HEADER.format(day="Wednesday", md="07.22") + "11:30am Radim Urbaniec vs Michal Kratochvil\n"
+    msg = {"author": {}, "timestamp": "2026-07-22T15:00:00+00:00", "content": text}
+    assert results_from_messages([msg]) == {}
