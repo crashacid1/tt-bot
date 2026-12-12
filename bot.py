@@ -14,7 +14,7 @@ from tt_parse import (
     header_date_or_none,
     resolve_match_time,
     results_from_messages,
-    unparsed_result_lines,
+    unparsed_details,
 )
 
 # ── Config ──────────────────────────────────────────────────────────────────
@@ -1042,7 +1042,7 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
             elif (int(cur["wins"]), int(cur["losses"]), int(cur["voids"])) != (w, l, v):
                 changed.append(row)
         stale = sorted(k for k in existing if k not in desired)
-        unparsed = unparsed_result_lines(messages)
+        unparsed = unparsed_details(messages)
 
         disc_year = summarize([r for r in _stats_rows(desired.values()) if r["match_date"].startswith("2026")])
         tab_year = summarize([r for r in existing_rows if str(r["match_date"]).startswith("2026")])
@@ -1070,11 +1070,27 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
             lines.append(f"`{m}  {signed(d):>7}  {signed(t):>6}`" + ("" if d == t else " ⚠️"))
         await notify_admin(session, "\n".join(lines))
         if unparsed:
+            try:
+                guild = await get_guild_id(session)
+            except Exception:
+                guild = None
             await notify_admin(
                 session,
-                "⚠️ Result lines the parser could NOT read (the count above misses them):\n"
-                + "\n".join(f"`{d}` {ln[:110]}" for d, ln in unparsed[:12]) + ("\n…" if len(unparsed) > 12 else ""),
+                f"⚠️ **{len(unparsed)} result lines the parser could NOT read** (the count above misses them). "
+                "Each: post date (click = open the post), the line, and the line before it. Next messages:",
             )
+            chunk, size = [], 0
+            for u in unparsed:
+                label = f"[{u['date']}](<https://discord.com/channels/{guild}/{PICKS_CHANNEL_ID}/{u['message_id']}>)" if guild and u["message_id"] else f"`{u['date']}`"
+                entry = f"{label} `{u['line'][:100]}`" + (f"\n↳ before: `{u['prev'][:70]}`" if u["prev"] and u["prev"] != u["line"] else "")
+                if size + len(entry) > 1700 and chunk:
+                    await notify_admin(session, "\n".join(chunk))
+                    await asyncio.sleep(1.5)  # Discord allows ~5 messages / 5 s per channel
+                    chunk, size = [], 0
+                chunk.append(entry)
+                size += len(entry) + 1
+            if chunk:
+                await notify_admin(session, "\n".join(chunk))
         if stale:
             # Same time slot (YYYYMMDD-HHMM) as a pick that exists in Discord = the same pick under
             # an older key (harmless: replaced by the new key). No match = orphan (duplicate or stray).
