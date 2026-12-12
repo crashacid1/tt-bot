@@ -918,7 +918,11 @@ async def post_monthly_report(session: aiohttp.ClientSession):
 
 # ── All-time tracker & yearly summary ────────────────────────────────────────
 
-ALLTIME_CHANNEL_ID = os.environ.get("ALLTIME_CHANNEL_ID", "").strip()  # empty = tracker off
+# Defaults to the admin channel (where the bot reports errors) while the system is being tested.
+# Set ALLTIME_CHANNEL_ID to another channel id to move it, or to "off" to disable the tracker.
+ALLTIME_CHANNEL_ID = os.environ.get("ALLTIME_CHANNEL_ID", "").strip() or ADMIN_RESULTS_CHANNEL_ID
+if ALLTIME_CHANNEL_ID.lower() == "off":
+    ALLTIME_CHANNEL_ID = ""
 ALLTIME_TITLE = "ALL-TIME RECORD"
 _bot_user_id: str = ""
 
@@ -946,14 +950,22 @@ async def update_alltime_tracker(session: aiohttp.ClientSession):
 
     bot_id = await get_bot_user_id(session)
     url = f"{DISCORD_API}/channels/{ALLTIME_CHANNEL_ID}/messages"
-    async with session.get(f"{url}?limit=50", headers=DISCORD_HEADERS) as r:
-        if r.status != 200:
-            raise RuntimeError(f"All-time channel read failed: {r.status}")
-        messages = await r.json()
-    existing = next(
-        (m for m in messages if m.get("author", {}).get("id") == bot_id and ALLTIME_TITLE in m.get("content", "")),
-        None,
-    )
+    # The channel is shared with error notices, so look back through up to 300 messages
+    existing = None
+    before = ""
+    for _ in range(3):
+        page_url = f"{url}?limit=100" + (f"&before={before}" if before else "")
+        async with session.get(page_url, headers=DISCORD_HEADERS) as r:
+            if r.status != 200:
+                raise RuntimeError(f"All-time channel read failed: {r.status}")
+            messages = await r.json()
+        existing = next(
+            (m for m in messages if m.get("author", {}).get("id") == bot_id and ALLTIME_TITLE in m.get("content", "")),
+            None,
+        )
+        if existing or len(messages) < 100:
+            break
+        before = messages[-1]["id"]
     if existing:
         async with session.patch(f"{url}/{existing['id']}", headers=DISCORD_HEADERS, json={"content": text}) as r:
             if r.status != 200:
