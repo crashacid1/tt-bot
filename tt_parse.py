@@ -304,12 +304,12 @@ def results_from_messages(messages: list[dict], since_date: date | None = None) 
 _LEGEND = re.compile(r"=\s*(bang|didn|no lines)|didn.?t hit", re.IGNORECASE)
 
 
-def unparsed_result_lines(messages: list[dict]) -> list[tuple]:
-    """(post_date_iso, line) for every line that carries a result emoji but was NOT read as a pick
-    (and is not the legend). A non-empty list means the history holds a format the parser does not
-    know, i.e. a count built from it would be too low."""
+def unparsed_details(messages: list[dict]) -> list[dict]:
+    """Every line that carries a result emoji but was NOT read as a pick (legend excluded), with
+    the date of its post, the physical line before it (context) and the message id (for a link).
+    A non-empty list means a format the parser does not know: a count built from it is too low."""
     out = []
-    for msg in messages:
+    for msg in sorted(messages, key=lambda m: m["timestamp"]):
         if msg.get("author", {}).get("bot"):
             continue
         content = msg.get("content", "")
@@ -318,8 +318,15 @@ def unparsed_result_lines(messages: list[dict]) -> list[tuple]:
         ts = datetime.fromisoformat(msg["timestamp"].replace("Z", "+00:00"))
         post_date = ts.astimezone(EST).date()
         parsed = {r["line"] for r in parse_result_lines(content, header_date(content, post_date))}
-        for raw in logical_lines(content):
+        logical = logical_lines(content)
+        for i, raw in enumerate(logical):
             line = raw.strip()
             if line and has_result(line) and line not in parsed and not _LEGEND.search(line):
-                out.append((post_date.isoformat(), line))
+                prev = next((p.strip() for p in reversed(logical[:i]) if p.strip()), "")
+                out.append({"date": post_date.isoformat(), "line": line, "prev": prev, "message_id": msg.get("id", "")})
     return out
+
+
+def unparsed_result_lines(messages: list[dict]) -> list[tuple]:
+    """(post_date_iso, line) pairs of unparsed_details."""
+    return [(d["date"], d["line"]) for d in unparsed_details(messages)]

@@ -382,3 +382,11 @@ def test_picks_wrapped_onto_two_lines_are_joined():
 def test_legend_after_a_pending_pick_is_not_swallowed():
     from tt_parse import logical_lines
     assert logical_lines("01:20pm A B vs C D OVER\n✅ =Bang\n") == ["01:20pm A B vs C D OVER", "✅ =Bang", ""]
+
+
+def test_unparsed_details_gives_date_context_and_message_id():
+    from tt_parse import unparsed_details
+    msg = {"id": "123", "author": {}, "timestamp": "2026-07-22T15:00:00+00:00",
+           "content": HEADER.format(day="Wednesday", md="07.22") + "11:30am Radim Urbanec vs Michal Kratochvil\n\nOVER✅\n"}
+    out = unparsed_details([msg])
+    assert out == [{"date": "2026-07-22", "line": "OVER✅", "prev": "11:30am Radim Urbanec vs Michal Kratochvil", "message_id": "123"}]
