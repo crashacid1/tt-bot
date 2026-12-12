@@ -265,3 +265,27 @@ def results_from_messages(messages: list[dict], since_date: date | None = None) 
             if has_result(row["pick"]):
                 out[row["key"]] = row
     return out
+
+
+_LEGEND = re.compile(r"=\s*(bang|didn|no lines)|didn.?t hit", re.IGNORECASE)
+
+
+def unparsed_result_lines(messages: list[dict]) -> list[tuple]:
+    """(post_date_iso, line) for every line that carries a result emoji but was NOT read as a pick
+    (and is not the legend). A non-empty list means the history holds a format the parser does not
+    know, i.e. a count built from it would be too low."""
+    out = []
+    for msg in messages:
+        if msg.get("author", {}).get("bot"):
+            continue
+        content = msg.get("content", "")
+        if not content.strip():
+            continue
+        ts = datetime.fromisoformat(msg["timestamp"].replace("Z", "+00:00"))
+        post_date = ts.astimezone(EST).date()
+        parsed = {r["line"] for r in parse_result_lines(content, header_date(content, post_date))}
+        for raw in content.split("\n"):
+            line = raw.strip()
+            if line and has_result(line) and line not in parsed and not _LEGEND.search(line):
+                out.append((post_date.isoformat(), line))
+    return out
