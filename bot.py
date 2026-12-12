@@ -999,6 +999,10 @@ async def post_yearly_report(session: aiohttp.ClientSession):
 # ── Full-history backfill ────────────────────────────────────────────────────
 
 BACKFILL = os.environ.get("BACKFILL", "").strip().lower()  # "", "dry" (report only) or "apply"
+# Posts before this day (EST) are ignored: the first posts (Jan 30 - Feb 1, 2026) used another format.
+# Set BACKFILL_FROM=all to read the whole channel.
+_bf = os.environ.get("BACKFILL_FROM", "2026-02-02").strip().lower()
+BACKFILL_FROM = None if _bf == "all" else date.fromisoformat(_bf)
 
 
 def _stats_rows(picks) -> list:
@@ -1020,8 +1024,13 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
             await notify_admin(session, "⚠️ Backfill: no messages read from the picks channel.")
             return
         first_ts = min(datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00")) for m in messages)
+        start = BACKFILL_FROM or date(2000, 1, 1)
+        messages = [
+            m for m in messages
+            if datetime.fromisoformat(m["timestamp"].replace("Z", "+00:00")).astimezone(EST).date() >= start
+        ]
         desired = results_from_messages(messages)
-        existing_rows = await db_get_results_between(session, date(2000, 1, 1), now.date() + timedelta(days=1))
+        existing_rows = await db_get_results_between(session, start, now.date() + timedelta(days=1))
         existing = {row["alert_key"]: row for row in existing_rows}
 
         new_rows, changed = [], []
@@ -1046,8 +1055,8 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
         months = sorted(set(by_m_d) | set(by_m_t))
 
         lines = [
-            f"📚 **Backfill ({mode})** — {len(messages)} messages read since "
-            f"{first_ts.astimezone(EST):%b %d, %Y}",
+            f"📚 **Backfill ({mode})** — {len(messages)} messages counted from {start:%b %d, %Y} "
+            f"(channel's first message: {first_ts.astimezone(EST):%b %d, %Y})",
             f"**2026 from Discord:** {disc_year['wins']}W-{disc_year['losses']}L-{disc_year['voids']}V "
             f"= **{signed(disc_year['net'])}** ({disc_year['win_rate']:.1f}%)",
             f"**2026 in `results`:** {tab_year['wins']}W-{tab_year['losses']}L-{tab_year['voids']}V "
