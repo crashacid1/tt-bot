@@ -125,7 +125,14 @@ def resolve_match_time(hour: int, minute: int, pick_date: date, now: datetime,
 
 # time at the start of a line (a league emoji or other symbols may come first);
 # am/pm is optional and no space is needed after it ("03:30pmJakub ...").
-_LINE_RE = re.compile(r"^[^\w]*(\d{1,2}):(\d{2})\s*([ap]m)?\s*(.*\S)\s*$", re.IGNORECASE)
+# "1:30am", "01:20 PM", "8;50am", "03.00pm", "1045am", "•730pm", "830 Player ..." (hour:minute with
+# ':', ';' or '.', or 3-4 digits followed by am/pm or by a name). A date like "12.03.26" is not a time.
+_LINE_RE = re.compile(
+    r"^[^\w]*(?P<h>[01]?\d|2[0-3])"
+    r"(?:[:;.](?P<m1>\d{2})|(?P<m2>\d{2})(?=\s*[ap]m\b|\s+[A-Za-z]))(?![\d.])"
+    r"\s*(?P<ap>[ap]m)?\s*(?P<rest>.*\S)\s*$",
+    re.IGNORECASE,
+)
 
 # "<p1> vs <p2> OVER ..." (same shapes the bot always accepted)
 _P1 = re.compile(
@@ -179,6 +186,7 @@ def _minutes(hour: int, minute: int, ampm: str | None, prev: int | None) -> int 
 _LEGEND_LINE = re.compile(r"=\s*(bang|didn|no lines)|didn.?t hit", re.IGNORECASE)
 _ENDS_VS = re.compile(r"\bvs\.?\s*$", re.IGNORECASE)
 _STARTS_VS = re.compile(r"^\s*vs\.?\b", re.IGNORECASE)
+_BARE_PICK = re.compile(r"^\s*(OVER|UNDER|OV|UN)\b", re.IGNORECASE)
 
 
 def logical_lines(text: str) -> list[str]:
@@ -194,6 +202,14 @@ def logical_lines(text: str) -> list[str]:
     while i < len(raw):
         line = raw[i]
         nxt = raw[i + 1] if i + 1 < len(raw) else ""
+        after_blank = raw[i + 2] if i + 2 < len(raw) else ""
+        if (
+            _LINE_RE.match(line) and not has_result(line) and not nxt.strip()
+            and _BARE_PICK.match(after_blank) and has_result(after_blank)
+        ):
+            out.append(line.rstrip() + " " + after_blank.strip())  # "A vs B" / blank / "OVER✅"
+            i += 3
+            continue
         if (
             _LINE_RE.match(line)
             and nxt.strip()
@@ -216,18 +232,39 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
     Returns dicts with: key / alert_key, match_time (EST datetime), match_date,
     player1, player2, pick (text of the line after the opponent/time, result
     emoji included), generic (True when the line needed the fallback reader),
-    line (the original text)."""
+    line (the original text), attached (extra lines folded into this pick).
+
+    Extra bets the capper writes on their own line (Split, DD, Lay, -2.5 first set...) belong to
+    the pick of the line above them: their text is appended to that pick ("<pick> + <extra>"),
+    so their emojis count as results of the same row. A pick written without a time takes the
+    time of the pick above it."""
     rows: list[dict] = []
     seen: set[str] = set()
     prev: int | None = None
+    last_row: dict | None = None   # row that extra lines attach to (None: nothing to attach to)
 
     for raw in logical_lines(text):
+        orig = raw.strip()
         m = _LINE_RE.match(raw)
         if not m:
-            continue
-        hour, minute, ampm, rest = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
+            # Not time-led: an extra bet of the pick above, or a pick whose time was forgotten
+            if not (orig and has_result(orig)) or _LEGEND_LINE.search(orig) or prev is None:
+                continue
+            if re.search(r"\bvs\.?\s", orig, re.IGNORECASE):
+                raw = f"{prev // 60}:{prev % 60:02d} {orig}"      # timeless pick: same time as the one above
+                m = _LINE_RE.match(raw)
+            elif last_row is not None and len(orig) <= 160:
+                last_row["pick"] = f"{last_row['pick']} + {orig}"
+                last_row.setdefault("attached", []).append(orig)
+                continue
+            else:
+                continue
+        hour = int(m.group("h"))
+        minute = int(m.group("m1") or m.group("m2"))
+        ampm, rest = m.group("ap"), m.group("rest")
         mins = _minutes(hour, minute, ampm, prev)
         if mins is None:
+            last_row = None
             continue
         prev = mins
         h24, mm = divmod(mins, 60)
@@ -255,13 +292,15 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
                 pick = rest
                 slug1, slug2 = _safe_slug(player1), _safe_slug(player2)
             else:
+                last_row = None
                 continue  # no result yet and not a standard line: nothing to record
 
         key = f"{pick_date:%Y%m%d}-{h24:02d}{mm:02d}-{slug1}v{slug2}"
         if key in seen:
+            last_row = None  # the same pick written twice: its extra lines are not counted twice
             continue
         seen.add(key)
-        rows.append({
+        row = {
             "key": key,
             "alert_key": key,
             "match_time": EST.localize(datetime(pick_date.year, pick_date.month, pick_date.day, h24, mm)),
@@ -270,8 +309,11 @@ def parse_result_lines(text: str, pick_date: date) -> list[dict]:
             "player2": player2,
             "pick": pick,
             "generic": generic,
-            "line": raw.strip(),
-        })
+            "line": orig,
+            "attached": [],
+        }
+        rows.append(row)
+        last_row = row
     return rows
 
 
@@ -317,7 +359,8 @@ def unparsed_details(messages: list[dict]) -> list[dict]:
             continue
         ts = datetime.fromisoformat(msg["timestamp"].replace("Z", "+00:00"))
         post_date = ts.astimezone(EST).date()
-        parsed = {r["line"] for r in parse_result_lines(content, header_date(content, post_date))}
+        parsed_rows = parse_result_lines(content, header_date(content, post_date))
+        parsed = {r["line"] for r in parsed_rows} | {x for r in parsed_rows for x in r["attached"]}
         logical = logical_lines(content)
         for i, raw in enumerate(logical):
             line = raw.strip()

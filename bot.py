@@ -1062,7 +1062,8 @@ async def backfill_history(session: aiohttp.ClientSession, mode: str):
             f"**2026 in `results`:** {tab_year['wins']}W-{tab_year['losses']}L-{tab_year['voids']}V "
             f"= **{signed(tab_year['net'])}**",
             f"Missing in table: {len(new_rows)} · wrong result: {len(changed)} · "
-            f"in table but not in Discord: {len(stale)} · unreadable result lines: {len(unparsed)}",
+            f"in table but not in Discord: {len(stale)} · unreadable result lines: {len(unparsed)} · "
+            f"extra lines folded into the pick above: {sum(len(r.get('attached', [])) for r in desired.values())}",
             "", "`month    discord   table`",
         ]
         for m in months:

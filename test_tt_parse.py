@@ -344,8 +344,8 @@ def test_header_weekday_rescues_a_mistyped_date():
 def test_unparsed_result_lines_flags_unknown_formats_but_not_legend():
     from tt_parse import unparsed_result_lines
     msg = {"author": {}, "timestamp": "2026-03-02T12:00:00+00:00",
-           "content": HEADER.format(day="Monday", md="03.02") + "1:30am Adamus K. vs Nowak J. OVER ✅\nAdamus K. over 74.5 ❌\n"}
-    out = unparsed_result_lines([msg])
+           "content": HEADER.format(day="Monday", md="03.02") + "Adamus K. over 74.5 ❌\n1:30am Adamus K. vs Nowak J. OVER ✅\n"}
+    out = unparsed_result_lines([msg])   # a result before any pick has nothing to attach to
     assert out == [("2026-03-02", "Adamus K. over 74.5 ❌")]
 
 
@@ -387,6 +387,79 @@ def test_legend_after_a_pending_pick_is_not_swallowed():
 def test_unparsed_details_gives_date_context_and_message_id():
     from tt_parse import unparsed_details
     msg = {"id": "123", "author": {}, "timestamp": "2026-07-22T15:00:00+00:00",
-           "content": HEADER.format(day="Wednesday", md="07.22") + "11:30am Radim Urbanec vs Michal Kratochvil\n\nOVER✅\n"}
+           "content": HEADER.format(day="Wednesday", md="07.22") + "Split ✅\n11:30am Radim Urbanec vs Michal Kratochvil OVER\n"}
     out = unparsed_details([msg])
-    assert out == [{"date": "2026-07-22", "line": "OVER✅", "prev": "11:30am Radim Urbanec vs Michal Kratochvil", "message_id": "123"}]
+    assert out == [{"date": "2026-07-22", "line": "Split ✅", "prev": "💀 = no lines", "message_id": "123"}]
+
+
+# ── Lines from the real "unreadable" report (Feb-Sep 2026) ──────────────────────────────────
+
+def _picks(body, day, md, post=date(2026, 3, 1)):
+    text = HEADER.format(day=day, md=md) + body
+    return {r["key"]: r for r in parse_result_lines(text, post)}
+
+
+def _net(row):
+    return calculate_result(row["pick"])[:3]
+
+
+def test_extra_bet_on_its_own_line_joins_the_pick_above():
+    rows = _picks("01:55pm Baron vs Gumulinski OV 2-3 UNITS✅✅✅\nSPLIT IF GUMU WINS SET 1✅\n", "Sunday", "03.01")
+    assert len(rows) == 1 and _net(next(iter(rows.values()))) == (4, 0, 0)
+
+
+def test_split_with_unmet_condition_is_a_void_not_a_loss():
+    rows = _picks("11:15am Veijl vs Makara OVER 77.5✅\nSPLIT IF VEIGL WINS SET 1💀\n", "Tuesday", "02.17", date(2026, 2, 17))
+    assert _net(next(iter(rows.values()))) == (1, 0, 1)
+
+
+def test_several_extras_in_a_row_all_go_to_the_same_pick_even_across_a_blank_line():
+    body = "08:45pm oracz vs Fomin -2.5 ❌\nLay ❌\n\nUnder 75.5-78.5❌\n09:00pm Aaa B. vs Ccc D. OVER✅\n"
+    rows = _picks(body, "Saturday", "02.28", date(2026, 2, 28))
+    first = rows["20260228-2045-oraczvfomin"] if "20260228-2045-oraczvfomin" in rows else list(rows.values())[0]
+    assert _net(first) == (0, 3, 0)
+    assert _net(list(rows.values())[1]) == (1, 0, 0)       # the next pick is untouched
+
+
+def test_repeated_pick_does_not_count_its_extras_twice():
+    body = "01:10pm A B vs C D OVER ✅\nSplit ✅\n01:10pm A B vs C D OVER ✅\nSplit ✅\n"
+    rows = _picks(body, "Monday", "03.02", date(2026, 3, 2))
+    assert len(rows) == 1 and _net(next(iter(rows.values()))) == (2, 0, 0)
+
+
+def test_odd_time_formats():
+    for line, key in [
+        ("8;50am Kosowski J. Vs Artur Grela. OV ❌", "20260210-0850-"),
+        ("03.00pm tuma vs Kadavy OV✅", "20260210-1500-"),
+        ("1045am Jurowicz vs Smolka UNDER 75.5❌", "20260210-1045-"),
+        ("•730pm Tuma vs Sychra OV ✅", "20260210-1930-"),
+        ("1240pm Kowal Split ❌:and DD❌❌", "20260210-1240-"),
+        ("1035am Staszczyk vs  Marchlewski 2U SPLIT if March wins first 💀", "20260210-1035-"),
+    ]:
+        rows = _picks(line + "\n", "Tuesday", "02.10", date(2026, 2, 10))
+        assert len(rows) == 1, line
+        assert next(iter(rows)).startswith(key), (line, list(rows))
+
+
+def test_time_without_am_pm_follows_the_pick_above():
+    rows = _picks("8:10am Benes R. vs Macurak M. OVER❌\n830 Grzegorz Adamiak vs Karol Strowski OVER ✅\n", "Tuesday", "07.28", date(2026, 7, 28))
+    assert any(k.startswith("20260728-0830-") for k in rows)
+
+
+def test_pick_without_a_time_takes_the_time_of_the_pick_above():
+    body = "06:15pm Jaroslaw Rolak vs Dawid Kotwica OVER ❌\nLukasz Pietraszko vs Kamil Kostyk OVER ❌AND SPLITDD❌❌❌\n"
+    rows = _picks(body, "Tuesday", "09.15", date(2026, 9, 15))
+    keys = list(rows)
+    assert all(k.startswith("20260915-1815-") for k in keys) and len(keys) == 2
+    assert _net(rows[keys[1]]) == (0, 4, 0)
+
+
+def test_over_after_a_blank_line_joins_its_pick():
+    rows = _picks("11:30am Radim Urbaniec vs Michal Kratochvil\n\nOVER✅\n", "Wednesday", "07.22", date(2026, 7, 22))
+    assert len(rows) == 1 and _net(next(iter(rows.values()))) == (1, 0, 0)
+
+
+def test_dates_and_units_are_not_mistaken_for_times():
+    from tt_parse import logical_lines
+    for line in ["12.03.26 EST", "75.5-78.5 ✅", "2-3 UNIT SPLIT IF KOMAR WINS FIRST✅✅✅", "2U SPLIT ✅✅", "-2.5 first set ✅", "1U split ✅"]:
+        assert parse_result_lines(line + "\n", date(2026, 3, 1)) == [], line
