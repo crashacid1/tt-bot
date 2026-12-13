@@ -687,6 +687,22 @@ async def notify_admin(session: aiohttp.ClientSession, text: str):
             print(f"⚠️ Admin notice failed: {r.status}")
 
 
+_admin_once: set = set()
+
+
+async def notify_admin_once(session: aiohttp.ClientSession, key: str, text: str):
+    """Tell the admin channel about a failure ONCE per distinct error (the loop retries every few
+    minutes: without this a persistent error would flood the channel, and with only a print the
+    error is invisible unless someone reads the Render logs)."""
+    if key in _admin_once:
+        return
+    _admin_once.add(key)
+    try:
+        await notify_admin(session, text)
+    except Exception as e:
+        print(f"⚠️ Admin notice failed: {e}")
+
+
 async def reconcile_results(session: aiohttp.ClientSession, days: int | None = None):
     async with _reconcile_lock:
         days = days or RECONCILE_DAYS
@@ -1816,6 +1832,10 @@ async def scanner_loop():
                     except Exception as e:
                         print(f"⚠️ All-time tracker failed, retrying in 10 minutes: {e}")
                         report_retry_at = now_est + timedelta(minutes=10)
+                        await notify_admin_once(
+                            session, f"alltime:{type(e).__name__}:{str(e)[:120]}",
+                            f"⚠️ All-time tracker failed ({type(e).__name__}): {str(e)[:300]}\nRetrying every 10 minutes.",
+                        )
 
                 # Weekly report — Monday (skip if the monthly report goes out instead)
                 if is_monday and not is_first_of_month and is_report_time and weekly_report_sent != today:
@@ -1845,6 +1865,10 @@ async def scanner_loop():
                 print("⚠️ Scan cycle timed out — restarting loop.")
             except Exception as e:
                 print(f"❌ Scanner error: {e}")
+                await notify_admin_once(
+                    session, f"scanner:{type(e).__name__}:{str(e)[:120]}",
+                    f"❌ Scanner error ({type(e).__name__}): {str(e)[:300]}\n(reported once; the bot keeps retrying)",
+                )
 
             await asyncio.sleep(CHECK_INTERVAL)
 
